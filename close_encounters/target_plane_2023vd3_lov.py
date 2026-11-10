@@ -3,7 +3,7 @@
 
 ## Objectives
 This script is a version of `target_plane_2023VD3.py` that, instead of a single orbit, propagates all the solutions
-along the line of variations (LOV) written by `2023_vd3_estimation_no_weights_lov.py`, and plots their B-plane traces
+along the line of variations (LOV) written by `2023_vd3_estimation_and_lov.py`, and plots their B-plane traces
 in the same plot.
 
 Each LOV solution is a different orbit, so it has its own close approach: each one is propagated to the close approach
@@ -28,8 +28,6 @@ import json
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
-import pandas as pd
-# JPL SBDB and Horizons queries
 from tudatpy.data.sbdb import SBDBquery
 from tudatpy.data.horizons import HorizonsQuery
 
@@ -37,12 +35,14 @@ from tudatpy.data.horizons import HorizonsQuery
 from tudatpy import constants
 from tudatpy.interface import spice
 from tudatpy.data import get_spice_kernel_path
-from tudatpy.dynamics import environment_setup, propagation_setup, simulator
+from tudatpy.dynamics import environment_setup, parameters_setup, propagation_setup, simulator
+from tudatpy.estimation import estimation_analysis
 from tudatpy.astro import close_encounters, element_conversion, time_representation
 from tudatpy.astro.time_representation import DateTime
 from tudatpy.math import interpolators
 from tudatpy.util import result2array
 from scipy.optimize import minimize_scalar
+from scipy.special import ndtr
 
 
 spice.load_standard_kernels()
@@ -64,15 +64,16 @@ global_frame_orientation = "J2000"
 
 # Folder of this example: the folder of the script, or the working folder when running the notebook
 example_folder = Path(__file__).parent if "__file__" in globals() else Path.cwd()
-# Folder written by 2023_vd3_estimation_no_weights_lov.py: one JSON file per LOV solution, and lov_summary.json
-lov_solutions_folder = example_folder / "tudat_lov_solutions_2023 VD3OBS80"
+# Line of variations to plot, written by 2023_vd3_estimation_and_lov.py (one JSON file per LOV solution, and
+# lov_summary.json): orbit solution ("jpl_published", "neocc_published" or "neocc_unpublished", see
+# 2023_vd3_estimation_and_lov.py) and data format ("OBS80" or "ADES") with which it was computed
+LOV_SOLUTION = "jpl_published"
+LOV_DATA_FORMAT = "ADES"
+lov_solutions_folder = example_folder / f"tudat_lov_solutions_{asteroid_name}_{LOV_SOLUTION}_{LOV_DATA_FORMAT}"
 
-# Refined sampling of the LOV (see "Refined sampling of the LOV" below). The saved LOV solutions are too far apart on
-# the target plane to resolve the Earth: for the 2034 close approach, 1 sigma along the LOV is about 1.2 million km,
-# so the 0.3 sigma spacing is about 364 000 km, i.e. about 24 capture cross section diameters (2 x 7600 km). Within refined_sigma_interval, number_of_refined_solutions solutions
-# are interpolated between the saved ones and propagated as well. Set refined_sigma_interval to None to skip it.
-# The interval below brackets the passage of the LOV close to the Earth found for the 2034 close approach.
-refined_sigma_interval = (-2.4, -2.1)
+# Refined sampling of the LOV (see "Refined sampling of the LOV" below).
+refined_sigma_interval = "auto"
+REFINED_HALF_WIDTH_IN_CAPTURE_RADII = 3.0
 number_of_refined_solutions = 101
 
 # B-plane coordinates: (B_T, B_R), with the default reference vector of compute_b_plane_coordinates (the -z axis of
@@ -108,7 +109,7 @@ for date, distance, v_inf_sbdb in zip(wanted_approaches["cd"], sbdb_closest_appr
 
 """
 ## Read the LOV solutions
-Each file has the format of the orbit solution of `2023_vd3_estimation_no_weights.py` (heliocentric ecliptic
+Each file has the format of the orbit solution of `2023_vd3_estimation_and_lov.py` (heliocentric ecliptic
 elements at the epoch of the JPL orbit solution, the gravitational parameter of the Sun used to compute them, $A_1$ and
 $A_2$), and an additional `lov` entry with the index of the solution along the LOV and its $\\sigma_{LOV}$. The
 solutions are sorted along the LOV, using `lov_summary.json` when it is available.
@@ -183,13 +184,6 @@ def interpolate_lov_solution(solutions, sigma):
     }
 
 
-if refined_sigma_interval is not None:
-    refined_sigmas = np.linspace(*refined_sigma_interval, number_of_refined_solutions)
-    refined_lov_solutions = [interpolate_lov_solution(lov_solutions, sigma) for sigma in refined_sigmas]
-    print(f"Interpolated {len(refined_lov_solutions)} refined LOV solutions, sigma_LOV from "
-          f"{refined_sigmas[0]:+.4f} to {refined_sigmas[-1]:+.4f} (step {np.diff(refined_sigmas).mean():.2e})")
-else:
-    refined_lov_solutions = list()
 print(f"\nRead {len(lov_solutions)} LOV solutions from {lov_solutions_folder}, "
       f"sigma_LOV from {lov_sigmas.min():+.2f} to {lov_sigmas.max():+.2f}")
 
@@ -342,14 +336,19 @@ def create_acceleration_models(radial_non_gravitational_parameter, yarkovsky_par
     )
 
 
-def propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_models, final_epoch):
-    """Propagate from the initial orbit epoch to final_epoch (forward or backward), return the dependent variables."""
+def propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_models, final_epoch,
+                               with_variational_equations=False):
+    """Propagate from the initial orbit epoch to final_epoch (forward or backward).
+
+    Returns the dependent variables (geocentric state) and, with with_variational_equations, the variational equations
+    solver, whose state transition matrices are used to propagate the covariance of the solution (None otherwise).
+    """
     direction = 1.0 if final_epoch > initial_orbit_epoch else -1.0
     control_settings = propagation_setup.integrator.step_size_control_custom_blockwise_scalar_tolerance(
         propagation_setup.integrator.standard_cartesian_state_element_blocks,
         1.0E-12, 1.0E-12)
 
-    validation_settings = propagation_setup.integrator.step_size_validation(1, 86400/2)
+    validation_settings = propagation_setup.integrator.step_size_validation(1, 86400)
 
     integrator_settings = propagation_setup.integrator.runge_kutta_variable_step(
         direction * 3600.0,
@@ -370,8 +369,16 @@ def propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_
         termination_settings,
         output_variables=dependent_variables_to_save,
     )
-    dynamics_simulator = simulator.create_dynamics_simulator(bodies, propagator_settings)
-    return dynamics_simulator.propagation_results.dependent_variable_history
+    if not with_variational_equations:
+        dynamics_simulator = simulator.create_dynamics_simulator(bodies, propagator_settings)
+        return dynamics_simulator.propagation_results.dependent_variable_history, None
+    # Variational equations of the initial state only: the state transition matrix maps the covariance of the initial
+    # state to any epoch of the propagation
+    parameter_set = parameters_setup.create_parameter_set(
+        parameters_setup.initial_states(propagator_settings, bodies), bodies, propagator_settings
+    )
+    variational_solver = simulator.create_variational_equations_solver(bodies, propagator_settings, parameter_set)
+    return variational_solver.dynamics_simulator.propagation_results.dependent_variable_history, variational_solver
 
 
 window_start_epoch = close_approaches_start.to_epoch()
@@ -379,7 +386,14 @@ window_end_epoch = close_approaches_end.to_epoch()
 
 
 def geocentric_state_history_of_solution(solution):
-    """Geocentric state history of a solution over the close approach window, sorted by epoch."""
+    """Geocentric state history of a solution over the close approach window, sorted by epoch.
+
+    For a solution with a covariance (in the files of 2023_vd3_estimation_and_lov.py, only the nominal one), the
+    variational equations are integrated as well, and the variational equations solvers are returned with the interval
+    they cover, as a list of (first epoch, last epoch, solver).
+    """
+    with_variational_equations = "covariance_heliocentric_state_j2000" in solution
+    variational_solvers = list()
     initial_orbit_epoch, initial_state = initial_state_of_solution(solution)
     acceleration_models = create_acceleration_models(solution["A1"], solution["A2"])
     final_epochs = list()
@@ -389,9 +403,14 @@ def geocentric_state_history_of_solution(solution):
         final_epochs.append(window_start_epoch)  # backward
     history = dict()
     for final_epoch in final_epochs:
-        history.update(propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_models, final_epoch))
+        propagated_history, variational_solver = propagate_geocentric_state(
+            initial_state, initial_orbit_epoch, acceleration_models, final_epoch, with_variational_equations
+        )
+        history.update(propagated_history)
+        if variational_solver is not None:
+            variational_solvers.append((min(propagated_history), max(propagated_history), variational_solver))
     # Sort by epoch: the local minimum search assumes neighbouring rows are neighbouring epochs
-    return dict(sorted(history.items()))
+    return dict(sorted(history.items())), variational_solvers
 
 
 """
@@ -479,6 +498,89 @@ def earth_heliocentric_state(epoch):
     return spice.get_body_cartesian_state_at_epoch(target_body, "Sun", global_frame_orientation, "NONE", epoch)
 
 
+def b_plane_covariance(geocentric_state, relative_acceleration, state_covariance, b_plane, reference_trace):
+    """Covariance of the B-plane coordinates (B_T, B_R) of a trace, on the axes of a reference B-plane [m^2].
+
+    The covariance of the geocentric state at the close approach (equal to the covariance of the heliocentric state,
+    since the ephemeris of the Earth is not uncertain) is mapped on the B-plane with the partials J M of Farnocchia et
+    al. (2019, Eq. 30): M accounts for the shift of the close approach epoch of the varied trajectories, and J are the
+    partials of the B vector projected on the fixed axes of the B-plane of the trace (Eq. 22). The resulting ellipse
+    is then expressed on the axes of the reference (JPL) B-plane, the common frame of all traces, by projecting the
+    axes of the B-plane of the trace on it. This neglects the small tilt between the two B-planes.
+    """
+    variation_matrix = close_encounters.compute_close_approach_state_variation_matrix(
+        geocentric_state, relative_acceleration
+    )
+    partials = close_encounters.compute_b_plane_coordinates_partials(
+        geocentric_state, earth_gravitational_parameter, use_nominal_b_plane_axes=True
+    ) @ variation_matrix
+    covariance_on_own_axes = partials @ state_covariance @ partials.T
+    # Components of the (T, R) axes of the B-plane of the trace on the (T, R) axes of the reference B-plane
+    own_axes_on_reference_axes = (
+        reference_trace["b_plane"].rotation_matrix_to_b_plane_frame[:2]
+        @ np.column_stack([b_plane["b_plane"].t_unit_vector, b_plane["b_plane"].r_unit_vector])
+    )
+    return own_axes_on_reference_axes @ covariance_on_own_axes @ own_axes_on_reference_axes.T
+
+
+# Time step of the central differences of the interpolated geocentric velocity giving the relative acceleration
+ACCELERATION_DIFFERENCE_STEP = 60.0  # s
+
+
+def relative_acceleration_at(geocentric_state_interpolator, epoch):
+    """Acceleration of the asteroid relative to the Earth, including all accelerations of the dynamical model [m/s^2]."""
+    step = ACCELERATION_DIFFERENCE_STEP
+    return (np.asarray(geocentric_state_interpolator.interpolate(epoch + step))[3:]
+            - np.asarray(geocentric_state_interpolator.interpolate(epoch - step))[3:]) / (2.0 * step)
+
+
+def propagated_state_covariance(initial_covariance, variational_solvers, epoch):
+    """Covariance of the state at epoch, propagated with the state transition matrix of the solver covering it."""
+    for first_epoch, last_epoch, variational_solver in variational_solvers:
+        if first_epoch <= epoch <= last_epoch:
+            propagated = estimation_analysis.propagate_covariance(
+                initial_covariance, variational_solver.state_transition_interface, [float(epoch)]
+            )
+            return np.asarray(list(propagated.values())[0])
+    raise RuntimeError(f"No propagation with variational equations covers the epoch {epoch}")
+
+
+def ellipse_parameters(covariance):
+    """1-sigma semi-major and semi-minor axes [m], and unit vector of the semi-major axis, of a 2x2 covariance."""
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    eigenvalues = np.clip(eigenvalues, 0.0, None)
+    return np.sqrt(eigenvalues[1]), np.sqrt(eigenvalues[0]), eigenvectors[:, 1]
+
+
+def ellipse_points(covariance, center, number_of_sigmas, number_of_points=20001):
+    """Points of the number_of_sigmas covariance ellipse around center (2 x number_of_points array)."""
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    angles = np.linspace(0.0, 2.0 * np.pi, number_of_points)
+    unit_circle = np.vstack([np.cos(angles), np.sin(angles)])
+    return np.asarray(center)[:, None] + number_of_sigmas * eigenvectors @ (
+        np.sqrt(np.clip(eigenvalues, 0.0, None))[:, None] * unit_circle
+    )
+
+
+def linear_impact_probability(covariance, center, capture_radius, number_of_points=20001):
+    """Probability that a trace falls inside the capture cross section, for a Gaussian distribution on the B-plane.
+
+    The distribution has mean center and covariance covariance (linear mapping of the orbit uncertainty). In the frame
+    of the principal axes of the covariance, the two coordinates are independent: the probability is integrated
+    numerically along the major axis, and analytically (normal cumulative distribution) along the minor axis, across
+    the chord of the capture cross section, centred on the origin of the B-plane.
+    """
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    sigma_minor, sigma_major = np.sqrt(np.clip(eigenvalues, 0.0, None))
+    center_minor, center_major = eigenvectors.T @ np.asarray(center)
+    major = np.linspace(-capture_radius, capture_radius, number_of_points)
+    half_chord = np.sqrt(np.clip(capture_radius ** 2 - major ** 2, 0.0, None))
+    density_major = np.exp(-0.5 * ((major - center_major) / sigma_major) ** 2) / (np.sqrt(2.0 * np.pi) * sigma_major)
+    probability_minor = ndtr((half_chord - center_minor) / sigma_minor) - ndtr((-half_chord - center_minor) / sigma_minor)
+    return np.trapezoid(density_major * probability_minor, major) if hasattr(np, "trapezoid") else np.trapz(
+        density_major * probability_minor, major)
+
+
 def compute_opik(geocentric_state, epoch):
     """Öpik coordinates (xi, zeta) [m] of a geocentric state at epoch, with compute_opik_coordinates."""
     return np.asarray(close_encounters.compute_opik_coordinates(
@@ -558,9 +660,8 @@ earth_radius = spice.get_average_radius(target_body)
 
 def traces_of_solution(solution):
     """B-plane traces of a solution at each SBDB close approach, in the JPL B-plane frame of that close approach."""
-    geocentric_state_interpolator, tudat_close_approach_epochs = find_close_approaches(
-        geocentric_state_history_of_solution(solution)
-    )
+    geocentric_state_history, variational_solvers = geocentric_state_history_of_solution(solution)
+    geocentric_state_interpolator, tudat_close_approach_epochs = find_close_approaches(geocentric_state_history)
     if tudat_close_approach_epochs.size == 0:
         raise RuntimeError(f"No close approach found in the window for LOV solution "
                            f"sigma_LOV = {solution['lov']['sigma_lov']:+.4f}")
@@ -579,6 +680,18 @@ def traces_of_solution(solution):
         trace["out_of_jpl_plane"] = np.dot(
             trace["b_plane"].b_vector - jpl_trace["b_plane"].b_vector, jpl_trace["b_plane"].s_unit_vector
         )
+        # Covariance of the trace on the axes of the JPL B-plane (nominal solution only)
+        trace["covariance_in_jpl_frame"] = None
+        if variational_solvers:
+            trace["covariance_in_jpl_frame"] = b_plane_covariance(
+                geocentric_state,
+                relative_acceleration_at(geocentric_state_interpolator, tudat_epoch),
+                propagated_state_covariance(
+                    np.asarray(solution["covariance_heliocentric_state_j2000"]), variational_solvers, tudat_epoch
+                ),
+                trace,
+                jpl_trace,
+            )
         traces.append(trace)
     return traces
 
@@ -590,6 +703,77 @@ for index_solution, solution in enumerate(lov_solutions):
           f"{index_solution + 1} of {len(lov_solutions)}")
     for index_sbdb, trace in enumerate(traces_of_solution(solution)):
         lov_traces[index_sbdb].append(trace)
+
+"""
+### Automatic choice of the refined interval
+With refined_sigma_interval = "auto", the interval is chosen from the traces of the saved solutions, so that it
+follows the LOV that is read (for 2023 VD3 in 2034, the passage close to the Earth is at sigma_LOV of about -2.35 with
+the ADES data and about -1.55 with the 80-column data of the same solution).
+
+* For each pair of consecutive saved solutions, the LOV between them is approximated by the straight segment joining
+  their traces on the B-plane (the tilt column of the table below shows that the LOV bends by at most a few
+  thousand km over its whole length, i.e. negligibly over the 0.3 sigma between two saved solutions).
+* The point of the segment closest to the Earth (the origin of the B-plane) is found by projecting the origin on it,
+  P(t) = P1 + t (P2 - P1), t* = -P1 . (P2 - P1) / |P2 - P1|^2, clipped to [0, 1]. Since the saved solutions are
+  equally spaced in sigma_LOV and the trace moves at a nearly constant rate along the LOV, sigma_LOV is linear in t:
+  sigma* = sigma1 + t* (sigma2 - sigma1).
+* The segment with the smallest distance to the Earth gives the centre sigma* of the interval. Its half width is
+  REFINED_HALF_WIDTH_IN_CAPTURE_RADII capture radii, converted to sigma_LOV with the length of the segment per sigma,
+  so that the refined solutions cover the whole chord of the capture cross section (if the LOV crosses it) with a
+  margin. The interval is clipped to the saved LOV, outside which interpolate_lov_solution cannot be used.
+* With several close approaches, the interval spans the intervals of all of them.
+
+The estimate sigma* is only used to place the interval: the minimum distance and the part of the LOV inside the
+capture cross section are computed from the refined solutions, which are propagated.
+"""
+
+
+def automatic_refined_sigma_interval(traces, half_width_in_capture_radii):
+    """Interval of sigma_LOV around the closest passage of the LOV to the Earth, from the traces of the saved solutions."""
+    sigmas = np.array([trace["sigma_lov"] for trace in traces])
+    order = np.argsort(sigmas)
+    sigmas = sigmas[order]
+    points = np.array([traces[index]["coordinates_in_jpl_frame"] for index in order])
+    best = None
+    for index in range(len(sigmas) - 1):
+        start, direction = points[index], points[index + 1] - points[index]
+        t = np.clip(-np.dot(start, direction) / np.dot(direction, direction), 0.0, 1.0)
+        distance = np.linalg.norm(start + t * direction)
+        if best is None or distance < best["distance"]:
+            sigma_step = sigmas[index + 1] - sigmas[index]
+            best = {
+                "distance": distance,
+                "sigma": sigmas[index] + t * sigma_step,
+                "length_per_sigma": np.linalg.norm(direction) / sigma_step,
+                "capture_radius": close_encounters.compute_capture_radius(
+                    earth_radius, earth_gravitational_parameter, traces[order[index]]["v_inf"]),
+            }
+    half_width = half_width_in_capture_radii * best["capture_radius"] / best["length_per_sigma"]
+    interval = (max(best["sigma"] - half_width, sigmas[0]), min(best["sigma"] + half_width, sigmas[-1]))
+    return interval, best
+
+
+if refined_sigma_interval == "auto":
+    intervals = list()
+    for index_sbdb, traces in enumerate(lov_traces):
+        interval, closest = automatic_refined_sigma_interval(traces, REFINED_HALF_WIDTH_IN_CAPTURE_RADII)
+        print(f"\nClose approach {wanted_approaches['cd'][index_sbdb]}: the saved LOV passes closest to the Earth at "
+              f"sigma_LOV ~ {closest['sigma']:+.4f}, B ~ {closest['distance'] / 1e3:.1f} km (straight segments "
+              f"between the saved traces; capture radius {closest['capture_radius'] / 1e3:.1f} km, "
+              f"{closest['length_per_sigma'] / 1e3:.1f} km per sigma_LOV)")
+        intervals.append(interval)
+    refined_sigma_interval = (min(interval[0] for interval in intervals), max(interval[1] for interval in intervals))
+    print(f"Automatic refined interval: sigma_LOV from {refined_sigma_interval[0]:+.4f} to "
+          f"{refined_sigma_interval[1]:+.4f}")
+
+if refined_sigma_interval is not None:
+    refined_sigmas = np.linspace(*refined_sigma_interval, number_of_refined_solutions)
+    refined_lov_solutions = [interpolate_lov_solution(lov_solutions, sigma) for sigma in refined_sigmas]
+    step = f"step {np.diff(refined_sigmas).mean():.2e}" if refined_sigmas.size > 1 else "a single solution"
+    print(f"Interpolated {len(refined_lov_solutions)} refined LOV solutions, sigma_LOV from "
+          f"{refined_sigmas[0]:+.4f} to {refined_sigmas[-1]:+.4f} ({step})")
+else:
+    refined_lov_solutions = list()
 
 # refined_lov_traces[index_sbdb][index_solution]: same, for the refined (interpolated) solutions. Each one is
 # propagated and processed exactly as a saved solution, with its own close approach epoch.
@@ -614,6 +798,7 @@ for index_sbdb, sbdb_epoch in enumerate(sbdb_close_approach_epochs):
         "jpl_opik": jpl_opik_coordinates[index_sbdb],
         "lov": lov_traces[index_sbdb],
         "refined_lov": refined_lov_traces[index_sbdb],
+        "nominal_covariance": None,
     })
 
 for close_approach in close_approaches:
@@ -653,6 +838,35 @@ for close_approach in close_approaches:
         else:
             print("  No refined solution inside the capture cross section")
 
+    # Covariance of the nominal solution mapped on the B-plane, compared with the LOV traces. In the linear
+    # approximation, and for an elongated uncertainty region, the LOV maps on the semi-major axis of the ellipse,
+    # and the traces are one semi-major axis apart per sigma_LOV.
+    nominal_trace = min(close_approach["lov"], key=lambda trace: abs(trace["sigma_lov"]))
+    close_approach["nominal_covariance"] = nominal_trace["covariance_in_jpl_frame"]
+    if close_approach["nominal_covariance"] is None:
+        print("  No covariance in the nominal LOV solution file: the covariance is not mapped on the B-plane")
+        continue
+    semi_major, semi_minor, major_axis = ellipse_parameters(close_approach["nominal_covariance"])
+    lov_sigmas_ca = np.array([trace["sigma_lov"] for trace in close_approach["lov"]])
+    lov_coordinates = np.array([trace["coordinates_in_jpl_frame"] for trace in close_approach["lov"]])
+    # Straight line fitted through the LOV traces, as a function of sigma_LOV: its slope is the displacement per sigma
+    lov_slope = np.polyfit(lov_sigmas_ca, lov_coordinates, 1)[0]
+    lov_angle = np.degrees(np.arccos(min(abs(lov_slope @ major_axis) / np.linalg.norm(lov_slope), 1.0)))
+    nominal_capture_radius = close_encounters.compute_capture_radius(
+        earth_radius, earth_gravitational_parameter, nominal_trace["v_inf"]
+    )
+    earth_offset = -nominal_trace["coordinates_in_jpl_frame"]
+    print("  Covariance of the nominal solution on the B-plane (JPL frame):")
+    print(f"    1-sigma semi-major axis {semi_major / 1e3:.1f} km, semi-minor axis {semi_minor / 1e3:.3f} km "
+          f"(ratio {semi_major / semi_minor:.3e})")
+    print(f"    LOV (straight line fitted through the saved traces): {np.linalg.norm(lov_slope) / 1e3:.1f} km per sigma_LOV,"
+          f" i.e. {np.linalg.norm(lov_slope) / semi_major:.5f} semi-major axes; angle with the semi-major axis "
+          f"{lov_angle:.4f} deg")
+    print(f"    Centre of the Earth: {np.sqrt(earth_offset @ np.linalg.solve(close_approach['nominal_covariance'], earth_offset)):.3f}"
+          f" sigma from the nominal trace (linear)")
+    print(f"    Linear impact probability (Gaussian on the B-plane, capture radius {nominal_capture_radius / 1e3:.1f} km): "
+          f"{linear_impact_probability(close_approach['nominal_covariance'], nominal_trace['coordinates_in_jpl_frame'], nominal_capture_radius):.3e}")
+
 
 
 """
@@ -660,7 +874,10 @@ for close_approach in close_approaches:
 One B-plane per close approach, in thousands of kilometres, in the coordinates $(B_T, B_R)$,
 as in `target_plane_2023VD3.py`. The LOV traces are coloured by their $\\sigma_{LOV}$ and joined in the order of the LOV;
 the nominal solution ($\\sigma_{LOV} = 0$) is marked with a star. The inset shows the LOV traces relative to the JPL
-trace, in kilometres, with the arc of the SBDB-only circle.
+trace, in kilometres, with the arc of the SBDB-only circle. If the nominal LOV solution file contains the covariance,
+the 1-sigma (solid) and 3-sigma (dashed) ellipses of the covariance of the nominal solution mapped on the B-plane are
+drawn around the nominal trace: in the linear approximation, the LOV runs along the semi-major axis of the ellipse,
+and the traces at sigma_LOV = +-1 and +-3 lie on the 1-sigma and 3-sigma ellipses.
 
 A second figure shows, against $\\sigma_{LOV}$, the offsets of the LOV traces from the JPL trace and their close approach
 epochs, and the distance of each trace from the straight line fitted through all of them: if the map from the LOV to
@@ -737,10 +954,19 @@ for ax, close_approach in zip(axes[0], close_approaches):
         zorder=5,
         label="Nominal solution",
     )
+    # 1-sigma (solid) and 3-sigma (dashed) covariance ellipses of the nominal solution
+    nominal_ellipses = list()
+    if close_approach["nominal_covariance"] is not None:
+        for number_of_sigmas, linestyle in ((1.0, "-"), (3.0, "--")):
+            ellipse = ellipse_points(close_approach["nominal_covariance"], coordinates[nominal], number_of_sigmas)
+            nominal_ellipses.append((number_of_sigmas, linestyle, ellipse))
+            ax.plot(ellipse[0] / 1e6, ellipse[1] / 1e6, color="black", linestyle=linestyle, linewidth=0.9, zorder=3,
+                    label=f"{number_of_sigmas:.0f}$\\sigma$ covariance ellipse of the nominal solution")
     ax.axhline(0.0, color="grey", linewidth=0.5)
     ax.axvline(0.0, color="grey", linewidth=0.5)
     ax.set_aspect("equal")
-    plot_limit = 1.3 * max(max(trace["B"] for trace in traces), close_approach["sbdb_B"]) / 1e6
+    plot_limit = max([1.3 * max(max(trace["B"] for trace in traces), close_approach["sbdb_B"])]
+                     + [1.05 * np.abs(ellipse).max() for _, _, ellipse in nominal_ellipses]) / 1e6
     ax.set_xlim(-plot_limit, plot_limit)
     ax.set_ylim(-plot_limit, plot_limit)
     ax.set_xlabel(f"${coordinate_symbols[0]}$ [$10^3$ km]")
@@ -780,6 +1006,9 @@ for ax, close_approach in zip(axes[0], close_approaches):
     ax_inset.set_ylim(inset_center[1] - inset_half_width, inset_center[1] + inset_half_width)
     ax_inset.set_title(f"LOV $-$ JPL: nominal {np.linalg.norm(offsets[nominal]):.1f} km, "
                        f"spread {np.linalg.norm(offsets[-1] - offsets[0]):.1f} km", fontsize=8)
+    for number_of_sigmas, linestyle, ellipse in nominal_ellipses:
+        ax_inset.plot((ellipse[0] - jpl_b_t) / 1e3, (ellipse[1] - jpl_b_r) / 1e3, color="black", linestyle=linestyle,
+                      linewidth=0.7)
     ax_inset.set_xlabel(f"$\\Delta {coordinate_symbols[0]}$ [km]", fontsize=7)
     ax_inset.set_ylabel(f"$\\Delta {coordinate_symbols[1]}$ [km]", fontsize=7)
     ax_inset.tick_params(labelsize=6)
@@ -931,6 +1160,14 @@ if refined_lov_solutions:
         if in_window.any():
             ax.scatter(saved[in_window, 0], saved[in_window, 1], color="black", marker="s", s=25, zorder=5,
                        label="Saved LOV traces")
+        if close_approach["nominal_covariance"] is not None:
+            nominal_coordinates = min(close_approach["lov"], key=lambda trace: abs(trace["sigma_lov"]))[
+                "coordinates_in_jpl_frame"]
+            for number_of_sigmas, linestyle in ((1.0, "-"), (3.0, "--")):
+                ellipse = ellipse_points(close_approach["nominal_covariance"], nominal_coordinates, number_of_sigmas,
+                                         number_of_points=200001) / 1e3
+                ax.plot(ellipse[0], ellipse[1], color="black", linestyle=linestyle, linewidth=0.8,
+                        label=f"{number_of_sigmas:.0f}$\\sigma$ ellipse of the nominal solution")
         ax.set_aspect("equal")
         ax.set_xlim(-half_width, half_width)
         ax.set_ylim(-half_width, half_width)

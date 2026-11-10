@@ -68,7 +68,8 @@ from tudatpy.data.horizons import HorizonsQuery
 from tudatpy import constants
 from tudatpy.interface import spice
 from tudatpy.data import get_spice_kernel_path
-from tudatpy.dynamics import environment_setup, propagation_setup, simulator
+from tudatpy.dynamics import environment_setup, parameters_setup, propagation_setup, simulator
+from tudatpy.estimation import estimation_analysis
 from tudatpy.astro import close_encounters, element_conversion, time_representation
 from tudatpy.astro.time_representation import DateTime
 from tudatpy.math import interpolators
@@ -111,23 +112,41 @@ close_approaches_end = DateTime(2034, 12, 30)  # TDB
 global_frame_origin = "Sun"
 global_frame_orientation = "J2000"
 
-# Orbit solutions whose close approaches are computed and plotted on the same B-plane. Each entry is either the name
-# of a JSON file written by one of the estimation scripts (in the folder of this example), or "jpl" for the JPL orbit
-# solution from the SBDB. The label of each solution in the printouts and plots is given by SOLUTION_LABELS, or by the
-# file name when it is not listed there.
-SOLUTIONS_LIST = [
-    "tudat_orbit_solution_2023 VD3_time_weightsADES.json",
-    "tudat_orbit_solution_2023 VD3_time_weightsOBS80.json",
-    "tudat_orbit_solution_2023 VD3ADES.json",
-    "tudat_orbit_solution_2023 VD3OBS80.json",
+# Orbit solutions whose close approaches are computed and plotted on the same B-plane, as (solution, data format,
+# epoch) entries. The solutions are those of orbit_solution_settings.py: "jpl_published", "neocc_published" or
+# "neocc_unpublished"; the data format is "OBS80" or "ADES"; the epoch is "jpl" for the files written (at the epoch of
+# the JPL orbit solution) by 2023_vd3_estimation_no_time_weights.py, or "aegis" for those written (at the epoch of the
+# Aegis orbit) by 2023_vd3_estimation_time_weights.py. The entry "jpl" (instead of a tuple) adds the JPL orbit solution
+# from the SBDB, propagated by tudat.
+SOLUTIONS_TO_PLOT = [
+    ("jpl_published", "ADES", "jpl"),
+    ("jpl_published", "OBS80", "jpl"),
+    ("neocc_published", "ADES", "jpl"),
+    ("neocc_published", "OBS80", "jpl"),
+    ("neocc_unpublished", "ADES", "jpl"),
+    ("neocc_unpublished", "OBS80", "jpl")
 ]
-SOLUTION_LABELS = {
-    "tudat_orbit_solution_2023 VD3_time_weightsADES.json": "Time weights, ADES times",
-    "tudat_orbit_solution_2023 VD3_time_weightsOBS80.json": "Time weights, 80-column times",
-    "tudat_orbit_solution_2023 VD3ADES.json": "No time weights, ADES times",
-    "tudat_orbit_solution_2023 VD3OBS80.json": "No time weights, 80-column times",
-    "jpl": "JPL orbit solution (SBDB), propagated by tudat",
+SOLUTION_NAMES = {
+    "jpl_published": "JPL published (no C40, VFCC17)",
+    "neocc_published": "NEOCC published",
+    "neocc_unpublished": "NEOCC unpublished (time unc.)",
 }
+
+
+def orbit_solution_file_name(solution, data_format, epoch):
+    """Name of the JSON file of an orbit solution, as written by the estimation scripts (orbit_solution_settings.py)."""
+    suffix = {"jpl": "", "aegis": "_aegis_epoch"}[epoch]
+    return f"tudat_orbit_solution_{asteroid_name}_{solution}_{data_format}{suffix}.json"
+
+
+# File names (or "jpl") of the solutions, and their labels in the printouts and plots
+SOLUTIONS_LIST = [entry if entry == "jpl" else orbit_solution_file_name(*entry) for entry in SOLUTIONS_TO_PLOT]
+SOLUTION_LABELS = {"jpl": "JPL orbit solution (SBDB), propagated by tudat"}
+SOLUTION_LABELS.update({
+    orbit_solution_file_name(*entry): f"{SOLUTION_NAMES[entry[0]]}, {entry[1]}"
+                                      + (" (Aegis epoch)" if entry[2] == "aegis" else "")
+    for entry in SOLUTIONS_TO_PLOT if entry != "jpl"
+})
 # Folder of this example: the folder of the script, or the working folder when running the notebook
 example_folder = Path(__file__).parent if "__file__" in globals() else Path.cwd()
 
@@ -233,6 +252,8 @@ def read_initial_orbit(entry):
             "sun_gravitational_parameter": None,
             "A1": radial_non_gravitational_parameter,
             "A2": yarkovsky_parameter,
+            # The covariance of the JPL orbit solution is not used here
+            "covariance": None,
         }
     solution = json.loads((example_folder / entry).read_text())
     elements = solution["elements"]
@@ -250,6 +271,10 @@ def read_initial_orbit(entry):
         "sun_gravitational_parameter": solution["sun_gravitational_parameter"],
         "A1": solution["A1"],
         "A2": solution["A2"],
+        # Formal covariance of the heliocentric J2000 Cartesian state at the epoch of the file, written by the
+        # estimation scripts (None for files written before it was added)
+        "covariance": (np.asarray(solution["covariance_heliocentric_state_j2000"])
+                       if "covariance_heliocentric_state_j2000" in solution else None),
     }
 
 
@@ -262,6 +287,11 @@ for initial_orbit in initial_orbits:
     for name, value in zip(["i", "w", "om", "ma"], initial_orbit["elements"][2:]):
         print(f"  {name:>2} = {np.rad2deg(value):.13f} deg")
     print(f"  A1 = {initial_orbit['A1']:.4e} m/s^2, A2 = {initial_orbit['A2']:.4e} m/s^2")
+    if initial_orbit["covariance"] is not None:
+        position_sigma = np.sqrt(np.trace(initial_orbit["covariance"][:3, :3]))
+        print(f"  Covariance available (1-sigma position {position_sigma / 1e3:.3f} km): mapped on the B-plane")
+    else:
+        print("  No covariance available: only the trace is plotted")
 
 
 """
@@ -446,8 +476,13 @@ dependent_variables_to_save = [
     propagation_setup.dependent_variable.relative_velocity(asteroid_name, target_body),
 ]
 
-def propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_models, final_epoch):
-    """Propagate from the initial orbit epoch to final_epoch (forward or backward), return the dependent variables."""
+def propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_models, final_epoch,
+                               with_variational_equations=False):
+    """Propagate from the initial orbit epoch to final_epoch (forward or backward).
+
+    Returns the dependent variables (geocentric state) and, with with_variational_equations, the variational equations
+    solver, whose state transition matrices are used to propagate the covariance of the solution (None otherwise).
+    """
     direction = 1.0 if final_epoch > initial_orbit_epoch else -1.0
     control_settings = propagation_setup.integrator.step_size_control_custom_blockwise_scalar_tolerance(
         propagation_setup.integrator.standard_cartesian_state_element_blocks,
@@ -474,8 +509,16 @@ def propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_
         termination_settings,
         output_variables=dependent_variables_to_save,
     )
-    dynamics_simulator = simulator.create_dynamics_simulator(bodies, propagator_settings)
-    return dynamics_simulator.propagation_results.dependent_variable_history
+    if not with_variational_equations:
+        dynamics_simulator = simulator.create_dynamics_simulator(bodies, propagator_settings)
+        return dynamics_simulator.propagation_results.dependent_variable_history, None
+    # Variational equations of the initial state only: the state transition matrix maps the covariance of the initial
+    # state to any epoch of the propagation
+    parameter_set = parameters_setup.create_parameter_set(
+        parameters_setup.initial_states(propagator_settings, bodies), bodies, propagator_settings
+    )
+    variational_solver = simulator.create_variational_equations_solver(bodies, propagator_settings, parameter_set)
+    return variational_solver.dynamics_simulator.propagation_results.dependent_variable_history, variational_solver
 
 
 """
@@ -488,7 +531,13 @@ window_end_epoch = close_approaches_end.to_epoch()
 
 
 def geocentric_state_history_of_orbit(initial_orbit):
-    """Geocentric state history of a solution over the close approach window, sorted by epoch."""
+    """Geocentric state history of a solution over the close approach window, sorted by epoch.
+
+    For a solution with a covariance, the variational equations are integrated as well, and the variational equations
+    solvers are returned with the interval they cover, as a list of (first epoch, last epoch, solver).
+    """
+    with_variational_equations = initial_orbit["covariance"] is not None
+    variational_solvers = list()
     initial_orbit_epoch = initial_orbit["epoch"]
     initial_state = initial_state_of_orbit(initial_orbit)
     acceleration_models = create_acceleration_models(initial_orbit["A1"], initial_orbit["A2"])
@@ -502,10 +551,15 @@ def geocentric_state_history_of_orbit(initial_orbit):
         print(f"\nPropagating {initial_orbit['label']} {'forward' if final_epoch > initial_orbit_epoch else 'backward'} "
               f"from {DateTime.from_epoch(initial_orbit_epoch).to_iso_string()[:10]} to "
               f"{DateTime.from_epoch(final_epoch).to_iso_string()[:10]} TDB")
-        history.update(propagate_geocentric_state(initial_state, initial_orbit_epoch, acceleration_models, final_epoch))
+        propagated_history, variational_solver = propagate_geocentric_state(
+            initial_state, initial_orbit_epoch, acceleration_models, final_epoch, with_variational_equations
+        )
+        history.update(propagated_history)
+        if variational_solver is not None:
+            variational_solvers.append((min(propagated_history), max(propagated_history), variational_solver))
     # Sort by epoch: a backward propagation does not necessarily return the epochs in increasing order, and the
     # local minimum search below assumes neighbouring rows are neighbouring epochs
-    return dict(sorted(history.items()))
+    return dict(sorted(history.items())), variational_solvers
 
 
 
@@ -719,6 +773,72 @@ def earth_heliocentric_state(epoch):
     return spice.get_body_cartesian_state_at_epoch(target_body, "Sun", global_frame_orientation, "NONE", epoch)
 
 
+def b_plane_covariance_on_own_axes(geocentric_state, relative_acceleration, state_covariance):
+    """Covariance of the B-plane coordinates (B_T, B_R) of a trace, on the axes of its own B-plane [m^2].
+
+    The covariance of the geocentric state at the close approach (equal to the covariance of the heliocentric state,
+    since the ephemeris of the Earth is not uncertain) is mapped on the B-plane with the partials J M of Farnocchia et
+    al. (2019, Eq. 30): M accounts for the shift of the close approach epoch of the varied trajectories, and J are the
+    partials of the B vector projected on the fixed axes of the B-plane of the trace (Eq. 22).
+    """
+    variation_matrix = close_encounters.compute_close_approach_state_variation_matrix(
+        geocentric_state, relative_acceleration
+    )
+    partials = close_encounters.compute_b_plane_coordinates_partials(
+        geocentric_state, earth_gravitational_parameter, use_nominal_b_plane_axes=True
+    ) @ variation_matrix
+    return partials @ state_covariance @ partials.T
+
+
+def covariance_on_axes(covariance_on_own_axes, b_plane, axes):
+    """Covariance on the B-plane of a trace, expressed on two other axes (rows of `axes`, 2 x 3) [m^2].
+
+    The (T, R) axes of the B-plane of the trace are projected on the given axes. For the axes of another B-plane (the
+    JPL one), this neglects the small tilt between the two B-planes; the Öpik axes of the trace lie on its own B-plane.
+    """
+    own_axes_on_axes = axes @ np.column_stack([b_plane["b_plane"].t_unit_vector, b_plane["b_plane"].r_unit_vector])
+    return own_axes_on_axes @ covariance_on_own_axes @ own_axes_on_axes.T
+
+
+# Time step of the central differences of the interpolated geocentric velocity giving the relative acceleration
+ACCELERATION_DIFFERENCE_STEP = 60.0  # s
+
+
+def relative_acceleration_at(geocentric_state_interpolator, epoch):
+    """Acceleration of the asteroid relative to the Earth, including all accelerations of the dynamical model [m/s^2]."""
+    step = ACCELERATION_DIFFERENCE_STEP
+    return (np.asarray(geocentric_state_interpolator.interpolate(epoch + step))[3:]
+            - np.asarray(geocentric_state_interpolator.interpolate(epoch - step))[3:]) / (2.0 * step)
+
+
+def propagated_state_covariance(initial_covariance, variational_solvers, epoch):
+    """Covariance of the state at epoch, propagated with the state transition matrix of the solver covering it."""
+    for first_epoch, last_epoch, variational_solver in variational_solvers:
+        if first_epoch <= epoch <= last_epoch:
+            propagated = estimation_analysis.propagate_covariance(
+                initial_covariance, variational_solver.state_transition_interface, [float(epoch)]
+            )
+            return np.asarray(list(propagated.values())[0])
+    raise RuntimeError(f"No propagation with variational equations covers the epoch {epoch}")
+
+
+def ellipse_parameters(covariance):
+    """1-sigma semi-major and semi-minor axes [m], and unit vector of the semi-major axis, of a 2x2 covariance."""
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    eigenvalues = np.clip(eigenvalues, 0.0, None)
+    return np.sqrt(eigenvalues[1]), np.sqrt(eigenvalues[0]), eigenvectors[:, 1]
+
+
+def ellipse_points(covariance, center, number_of_sigmas, number_of_points=20001):
+    """Points of the number_of_sigmas covariance ellipse around center (2 x number_of_points array)."""
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    angles = np.linspace(0.0, 2.0 * np.pi, number_of_points)
+    unit_circle = np.vstack([np.cos(angles), np.sin(angles)])
+    return np.asarray(center)[:, None] + number_of_sigmas * eigenvectors @ (
+        np.sqrt(np.clip(eigenvalues, 0.0, None))[:, None] * unit_circle
+    )
+
+
 def compute_opik(geocentric_state, epoch):
     """Öpik coordinates (xi, zeta) [m] of a geocentric state at epoch, with compute_opik_coordinates."""
     return np.asarray(close_encounters.compute_opik_coordinates(
@@ -726,10 +846,20 @@ def compute_opik(geocentric_state, epoch):
     ))
 
 
+def opik_axes(geocentric_state, epoch):
+    """Unit vectors of the Öpik xi and zeta axes of a geocentric state at epoch (rows, 2 x 3).
+
+    As in compute_opik_coordinates, xi is along the T axis and zeta opposite to the R axis of the B-plane computed with
+    the Öpik reference direction.
+    """
+    b_plane = close_encounters.compute_b_plane_coordinates(
+        geocentric_state, earth_gravitational_parameter,
+        reference_direction=close_encounters.compute_opik_reference_direction(earth_heliocentric_state(epoch)),
+    )
+    return np.vstack([b_plane.t_unit_vector, -b_plane.r_unit_vector])
+
 # Öpik coordinates of the JPL traces, from the Horizons states at the SBDB close approach epochs
 jpl_opik_coordinates = [compute_opik(state[1:], state[0]) for state in horizons_states]
-
-
 
 """
 ## Tudat traces and comparison with JPL
@@ -769,9 +899,8 @@ close_approaches = [
 ]
 
 for initial_orbit in initial_orbits:
-    geocentric_state_interpolator, tudat_close_approach_epochs = find_close_approaches(
-        geocentric_state_history_of_orbit(initial_orbit)
-    )
+    geocentric_state_history, variational_solvers = geocentric_state_history_of_orbit(initial_orbit)
+    geocentric_state_interpolator, tudat_close_approach_epochs = find_close_approaches(geocentric_state_history)
     if tudat_close_approach_epochs.size == 0:
         raise RuntimeError(f"No close approach found in the window for {initial_orbit['label']}")
     print(f"\nClose approaches of {asteroid_name} to the {target_body} found by tudat ({initial_orbit['label']}):")
@@ -794,6 +923,23 @@ for initial_orbit in initial_orbits:
             b_plane["b_plane"].b_vector - close_approach["jpl"]["b_plane"].b_vector,
             close_approach["jpl"]["b_plane"].s_unit_vector,
         )
+        # Covariance of the trace on the axes of the JPL B-plane (the common frame of all traces, neglecting the small
+        # tilt between the B-planes), and on its own Öpik axes, from the covariance of the solution
+        b_plane["covariance_in_jpl_frame"] = None
+        b_plane["opik_covariance"] = None
+        if initial_orbit["covariance"] is not None:
+            geocentric_state = geocentric_state_interpolator.interpolate(tudat_epoch)
+            covariance_on_own_axes = b_plane_covariance_on_own_axes(
+                geocentric_state,
+                relative_acceleration_at(geocentric_state_interpolator, tudat_epoch),
+                propagated_state_covariance(initial_orbit["covariance"], variational_solvers, tudat_epoch),
+            )
+            b_plane["covariance_in_jpl_frame"] = covariance_on_axes(
+                covariance_on_own_axes, b_plane, close_approach["jpl"]["b_plane"].rotation_matrix_to_b_plane_frame[:2]
+            )
+            b_plane["opik_covariance"] = covariance_on_axes(
+                covariance_on_own_axes, b_plane, opik_axes(geocentric_state, tudat_epoch)
+            )
         close_approach["solutions"].append(b_plane)
 
 for close_approach in close_approaches:
@@ -834,6 +980,21 @@ for close_approach in close_approaches:
               f"{solution['opik_coordinates'][1] / 1e3:16.4f} {opik_differences[0] / 1e3:12.4f} "
               f"{opik_differences[1] / 1e3:12.4f} {np.linalg.norm(opik_differences) / 1e3:12.4f}")
 
+    # Covariance ellipses on the JPL B-plane: 1-sigma semi-axes, direction of the semi-major axis, and distance of the
+    # JPL trace from the trace of the solution in sigma (Mahalanobis distance, linear)
+    print("  Covariance on the B-plane (JPL frame), 1-sigma:")
+    print(f"  {'':34} {'semi-major [km]':>16} {'semi-minor [km]':>16} {'angle of major axis [deg]':>26} "
+          f"{'JPL trace [sigma]':>18}")
+    for solution in close_approach["solutions"]:
+        if solution["covariance_in_jpl_frame"] is None:
+            print(f"  {solution['label']:34} {'no covariance':>16}")
+            continue
+        semi_major, semi_minor, major_axis = ellipse_parameters(solution["covariance_in_jpl_frame"])
+        offset = close_approach["jpl_coordinates"] - solution["coordinates_in_jpl_frame"]
+        mahalanobis = np.sqrt(offset @ np.linalg.solve(solution["covariance_in_jpl_frame"], offset))
+        print(f"  {solution['label']:34} {semi_major / 1e3:16.4f} {semi_minor / 1e3:16.4f} "
+              f"{np.rad2deg(np.arctan2(major_axis[1], major_axis[0])):26.4f} {mahalanobis:18.3f}")
+
 
 
 """
@@ -843,6 +1004,8 @@ The **trace of each solution** in `SOLUTIONS_LIST` is the point $(B_T, B_R)$ com
 propagated orbit, projected on the axes of the JPL B-plane, and the **JPL trace** the point computed from the Horizons
 state. The **SBDB-only trace** is the dashed circle of radius $B$ computed from the SBDB distance and velocity at
 infinity. The inset shows the traces of all solutions and the SBDB-only trace relative to the JPL trace, in kilometres.
+For the solutions with a covariance, the 1-sigma (solid) and 3-sigma (dashed) ellipses of their covariance mapped on
+the B-plane are drawn around their trace, in the colour of the solution.
 The Earth and its capture cross section, whose radius is
 $b_\\oplus = R_\\oplus \\sqrt{1 + 2\\mu / (R_\\oplus v_\\infty^2)}$, are also shown: any asteroid with $B < b_\\oplus$
 impacts the Earth. For distant approaches, they are too small to be visible.
@@ -906,10 +1069,26 @@ for ax, close_approach in zip(axes[0], close_approaches):
             zorder=4,
             label=solution["label"],
         )
+        # 1-sigma (solid) and 3-sigma (dashed) covariance ellipses of the solution
+        if solution["covariance_in_jpl_frame"] is not None:
+            for number_of_sigmas, linestyle in ((1.0, "-"), (3.0, "--")):
+                ellipse = ellipse_points(solution["covariance_in_jpl_frame"], solution["coordinates_in_jpl_frame"],
+                                         number_of_sigmas)
+                ax.plot(ellipse[0] / 1e6, ellipse[1] / 1e6, color=solution_colors(index % 10), linestyle=linestyle,
+                        linewidth=0.9, zorder=3)
+    if any(solution["covariance_in_jpl_frame"] is not None for solution in solutions):
+        # Legend entries of the ellipses (the colour is the one of each solution)
+        ax.plot([], [], color="grey", linestyle="-", label="1$\\sigma$ covariance ellipse")
+        ax.plot([], [], color="grey", linestyle="--", label="3$\\sigma$ covariance ellipse")
     ax.axhline(0.0, color="grey", linewidth=0.5)
     ax.axvline(0.0, color="grey", linewidth=0.5)
     ax.set_aspect("equal")
-    plot_limit = 1.3 * max(max(solution["B"] for solution in solutions), close_approach["sbdb_B"]) / 1e6
+    ellipse_extent = max(
+        [np.abs(ellipse_points(solution["covariance_in_jpl_frame"], solution["coordinates_in_jpl_frame"], 3.0)).max()
+         for solution in solutions if solution["covariance_in_jpl_frame"] is not None] + [0.0]
+    )
+    plot_limit = max(1.3 * max(max(solution["B"] for solution in solutions), close_approach["sbdb_B"]),
+                     1.05 * ellipse_extent) / 1e6
     ax.set_xlim(-plot_limit, plot_limit)
     ax.set_ylim(-plot_limit, plot_limit)
     ax.set_xlabel(f"${coordinate_symbols[0]}$ [$10^3$ km]")
@@ -922,8 +1101,18 @@ for ax, close_approach in zip(axes[0], close_approaches):
     offsets = np.array([
         solution["coordinates_in_jpl_frame"] - close_approach["jpl_coordinates"] for solution in solutions
     ]) / 1e3
-    # Square window containing the traces of all solutions and the JPL trace (the origin), with a 10% margin
-    framed_points = np.vstack([offsets, np.zeros((1, 2))])
+    # Covariance ellipses relative to the JPL trace, in km
+    inset_ellipses = [
+        (index, number_of_sigmas, linestyle,
+         (ellipse_points(solution["covariance_in_jpl_frame"], solution["coordinates_in_jpl_frame"], number_of_sigmas)
+          - close_approach["jpl_coordinates"][:, None]) / 1e3)
+        for index, solution in enumerate(solutions) if solution["covariance_in_jpl_frame"] is not None
+        for number_of_sigmas, linestyle in ((1.0, "-"), (3.0, "--"))
+    ]
+    # Square window containing the traces of all solutions, their 1-sigma ellipses and the JPL trace (the origin),
+    # with a 10% margin
+    framed_points = np.vstack([offsets, np.zeros((1, 2))]
+                              + [ellipse.T for _, number_of_sigmas, _, ellipse in inset_ellipses if number_of_sigmas == 1.0])
     inset_center = 0.5 * (framed_points.min(axis=0) + framed_points.max(axis=0))
     inset_half_width = 0.6 * max(np.ptp(framed_points, axis=0).max(), 0.1)
 
@@ -948,6 +1137,8 @@ for ax, close_approach in zip(axes[0], close_approaches):
     ax_inset.set_aspect("equal")
     ax_inset.set_xlim(inset_center[0] - inset_half_width, inset_center[0] + inset_half_width)
     ax_inset.set_ylim(inset_center[1] - inset_half_width, inset_center[1] + inset_half_width)
+    for index, number_of_sigmas, linestyle, ellipse in inset_ellipses:
+        ax_inset.plot(ellipse[0], ellipse[1], color=solution_colors(index % 10), linestyle=linestyle, linewidth=0.7)
     ax_inset.set_title("Solutions $-$ JPL [km]", fontsize=8)
     ax_inset.set_xlabel(f"$\\Delta {coordinate_symbols[0]}$ [km]", fontsize=7)
     ax_inset.set_ylabel(f"$\\Delta {coordinate_symbols[1]}$ [km]", fontsize=7)
@@ -955,6 +1146,100 @@ for ax, close_approach in zip(axes[0], close_approaches):
     ax_inset.grid(True, alpha=0.3)
 
 plt.tight_layout()
+
+
+"""
+### Covariance ellipses in the principal axes of a reference solution
+On the B-plane, the semi-minor axis of the ellipses is about six orders of magnitude smaller than the semi-major axis,
+so that with equal scales they appear as segments (a logarithmic scale does not help, since it distorts the ellipses
+and cannot show negative coordinates). Here all ellipses are drawn on the same axes: the principal axes of the 1-sigma
+ellipse of the reference solution `ELLIPSE_REFERENCE_SOLUTION`, centred on its trace, with the semi-major axis in
+$10^3$ km and the semi-minor axis in km. The two scales differ, so that the ellipses keep their shape, and the small
+angle between the semi-major axis of each ellipse and the one of the reference (given in the legend) appears as a
+visible tilt. The left panel shows all traces and the JPL trace, the right panel zooms on the semi-minor axis of the
+reference ellipse.
+"""
+
+
+ELLIPSE_REFERENCE_SOLUTION = "JPL published (no C40, VFCC17), ADES"
+
+
+def plot_ellipses_in_reference_axes(axes_pair, labels, traces, covariances, reference_index, jpl_trace,
+                                    coordinate_symbols, title):
+    """Draw the traces and 1-sigma/3-sigma ellipses of all solutions on the principal axes of the reference ellipse.
+
+    The abscissa is along the semi-major axis of the reference ellipse [10^3 km], the ordinate along its semi-minor
+    axis [km], both relative to the reference trace. axes_pair holds the full view and the zoom on the semi-minor axis.
+    """
+    reference_semi_major, reference_semi_minor, major_axis = ellipse_parameters(covariances[reference_index])
+    # Rows: unit vectors along the semi-major and the semi-minor axes of the reference ellipse
+    rotation = np.array([major_axis, [-major_axis[1], major_axis[0]]])
+    origin = traces[reference_index]
+
+    def to_reference_axes(points):
+        return rotation @ (np.asarray(points).reshape(2, -1) - origin[:, None])
+
+    jpl_point = to_reference_axes(jpl_trace)[:, 0]
+    plotted_points = [jpl_point[:, None]]
+    for ax in axes_pair:
+        ax.scatter(jpl_point[0] / 1e6, jpl_point[1] / 1e3, facecolors="none", edgecolors="black", marker="o", s=120,
+                   zorder=5, label="JPL trace (Horizons state)")
+    for index, (label, trace, covariance) in enumerate(zip(labels, traces, covariances)):
+        color, marker = solution_colors(index % 10), solution_markers[index % len(solution_markers)]
+        center = to_reference_axes(trace)[:, 0]
+        legend_label = label
+        ellipses = []
+        if covariance is not None:
+            rotated_covariance = rotation @ covariance @ rotation.T
+            major = ellipse_parameters(rotated_covariance)[2]
+            tilt = np.rad2deg(np.arctan(major[1] / major[0]))
+            legend_label = f"{label} (tilt {tilt:+.4f} deg)"
+            ellipses = [(ellipse_points(rotated_covariance, center, number_of_sigmas), linestyle)
+                        for number_of_sigmas, linestyle in ((1.0, "-"), (3.0, "--"))]
+            plotted_points.append(ellipses[-1][0])
+        plotted_points.append(center[:, None])
+        for ax in axes_pair:
+            ax.scatter(center[0] / 1e6, center[1] / 1e3, color=color, marker=marker, s=70, zorder=6,
+                       label=legend_label if ax is axes_pair[0] else None)
+            for ellipse, linestyle in ellipses:
+                ax.plot(ellipse[0] / 1e6, ellipse[1] / 1e3, color=color, linestyle=linestyle, linewidth=0.9)
+
+    plotted_points = np.hstack(plotted_points)
+    x_limit = 1.05 * np.abs(plotted_points[0]).max() / 1e6
+    y_limit = 1.05 * np.abs(plotted_points[1]).max() / 1e3
+    zoom_limit = 4.0 * reference_semi_minor / 1e3
+    for ax, ordinate_limit, panel in zip(axes_pair, (y_limit, zoom_limit), ("all traces", "zoom on the reference")):
+        ax.plot([], [], color="grey", linestyle="-", label="1$\\sigma$ covariance ellipse")
+        ax.plot([], [], color="grey", linestyle="--", label="3$\\sigma$ covariance ellipse")
+        ax.axhline(0.0, color="grey", linewidth=0.5)
+        ax.axvline(0.0, color="grey", linewidth=0.5)
+        ax.set_xlim(-x_limit, x_limit)
+        ax.set_ylim(-ordinate_limit, ordinate_limit)
+        ax.set_xlabel(f"Along the semi-major axis of the reference [$10^3$ km]")
+        ax.set_ylabel(f"Along the semi-minor axis of the reference [km]")
+        ax.set_title(f"{title}, {panel}", fontsize=10)
+        ax.grid(True, alpha=0.3)
+    axes_pair[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.13), ncol=3, fontsize=8)
+    axes_pair[0].figure.suptitle(
+        f"Reference: {labels[reference_index]}, 1$\\sigma$ {reference_semi_major / 1e3:.0f} km $\\times$ "
+        f"{reference_semi_minor / 1e3:.3f} km; axes ${coordinate_symbols[0]}$, ${coordinate_symbols[1]}$ rotated by "
+        f"{np.rad2deg(np.arctan2(major_axis[1], major_axis[0])):.4f} deg", fontsize=9, y=0.995)
+
+
+for close_approach in close_approaches:
+    solutions = close_approach["solutions"]
+    labels = [solution["label"] for solution in solutions]
+    if ELLIPSE_REFERENCE_SOLUTION not in labels or solutions[labels.index(ELLIPSE_REFERENCE_SOLUTION)][
+            "covariance_in_jpl_frame"] is None:
+        continue
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 7.5))
+    plot_ellipses_in_reference_axes(
+        axes, labels, [solution["coordinates_in_jpl_frame"] for solution in solutions],
+        [solution["covariance_in_jpl_frame"] for solution in solutions], labels.index(ELLIPSE_REFERENCE_SOLUTION),
+        close_approach["jpl_coordinates"], coordinate_symbols,
+        f"{asteroid_name}, {close_approach['sbdb_date']}, B-plane",
+    )
+    fig.tight_layout()
 
 
 """
@@ -1025,4 +1310,30 @@ for ax, close_approach in zip(axes[0], close_approaches):
     ax_inset.grid(True, alpha=0.3)
 
 plt.tight_layout()
+
+
+"""
+### Öpik covariance ellipses in the principal axes of the reference solution
+Same plot as the B-plane one, in the Öpik coordinates $(\\xi, \\zeta)$: each trace and its ellipse are in their own
+Öpik frame, as in the Öpik plot above, and are drawn on the principal axes of the ellipse of
+`ELLIPSE_REFERENCE_SOLUTION`.
+"""
+
+
+for close_approach in close_approaches:
+    solutions = close_approach["solutions"]
+    labels = [solution["label"] for solution in solutions]
+    if ELLIPSE_REFERENCE_SOLUTION not in labels or solutions[labels.index(ELLIPSE_REFERENCE_SOLUTION)][
+            "opik_covariance"] is None:
+        continue
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 7.5))
+    plot_ellipses_in_reference_axes(
+        axes, labels, [solution["opik_coordinates"] for solution in solutions],
+        [solution["opik_covariance"] for solution in solutions], labels.index(ELLIPSE_REFERENCE_SOLUTION),
+        close_approach["jpl_opik"], ("\\xi", "\\zeta"),
+        f"{asteroid_name}, {close_approach['sbdb_date']}, Öpik",
+    )
+    fig.tight_layout()
+
+
 plt.show()

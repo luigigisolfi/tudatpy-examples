@@ -1,3 +1,36 @@
+"""
+# Orbit determination of 2023 VD3, and sampling of its line of variations
+
+This script estimates the orbit of 2023 VD3 from its astrometry, with both the MPC 80-column ("OBS80") and the ADES
+formats of the observations, which differ in their time tags (and in the precision of the angles). Three orbit
+solutions can be computed, selected with SOLUTION:
+
+* "jpl_published": the observations of all stations except C40 (which JPL excludes), with the VFCC17 weights computed by
+  tudat (Veres et al. 2017), without time uncertainties. Outliers are rejected by tudat: Horizons prefit residuals above
+  3 sigma, and the Carpino outlier rejection during the fit.
+* "neocc_published": the solution published by the ESA NEOCC, without time uncertainties: all 94 observations, with the
+  weights and the selection of its residual file NEOCC_PUBLISHED_RWO_PATH (VFCC17 weights with the OrbFit corrections for
+  most stations, and the uncertainties of the ADES records for F65, V37, V28 and Q63). The 4 observations that NEOCC
+  rejects are rejected, without any other outlier rejection.
+* "neocc_unpublished": the NEOCC (Aegis) solution with time uncertainties: all 94 observations, with the post-fit weights
+  (including the correlation between right ascension and declination) of its residual file NEOCC_UNPUBLISHED_RWO_PATH, in
+  which the uncertainty of the epoch of each observation is converted to an angular uncertainty along the sky motion.
+  Aegis accepts all observations, so none is rejected.
+
+For each format, the script:
+
+1. estimates the orbit, and compares it with the JPL orbit solution and with Horizons;
+2. with COMPARE_WITH_AEGIS, compares it with the Aegis orbit (and, for "neocc_unpublished", the residuals with the Aegis
+   residuals), and also saves it at the epoch of the Aegis orbit;
+3. saves it, with its covariance, at the epoch of the JPL orbit solution, for the target plane scripts;
+4. with COMPUTE_LOV, samples its line of variations (for the formats in LOV_DATASETS) and saves each LOV solution.
+
+Output files (read by target_plane_2023VD3.py and target_plane_2023vd3_lov.py):
+* tudat_orbit_solution_2023 VD3_<solution>_<OBS80|ADES>.json, at the epoch of the JPL orbit solution;
+* tudat_orbit_solution_2023 VD3_<solution>_<OBS80|ADES>_aegis_epoch.json, at the epoch of the Aegis orbit;
+* tudat_lov_solutions_2023 VD3_<solution>_<OBS80|ADES>/, one file per LOV solution.
+"""
+
 import json
 import sys
 import xml.etree.ElementTree as ElementTree
@@ -32,8 +65,312 @@ from tudatpy.data_input.tracking_data.ades import parse_ades_file
 # Name of Asteroid whose orbit is to be estimated
 TARGET = "2023 VD3"
 HORIZONS_TARGET = f"{TARGET};"
-DATASET_LABEL = "MPC astrometry"
-ADES_OBSERVATIONS_PATH = "2023VD3.obs_xml" # ADES astrometry, whose subFmt field records the format each observation was submitted in
+
+#####################################################################
+#################   ORBIT SOLUTIONS   ###############################
+#####################################################################
+
+FOLDER = Path(__file__).parent
+ADES_OBSERVATIONS_PATH = str(FOLDER / "2023VD3.obs_xml")  # ADES astrometry, with the original time tags
+NEOCC_PUBLISHED_RWO_PATH = FOLDER / "2023VD3.rwo"  # NEOCC published solution (OrbFit residual file)
+NEOCC_UNPUBLISHED_RWO_PATH = FOLDER / "2023VD3.rwo_xml"  # NEOCC solution with time uncertainties (ADES residual file)
+MATCH_TIME_TOLERANCE = 1.0  # [s] largest time difference between an observation and its NEOCC record
+MATCH_ANGLE_TOLERANCE = 0.5  # [arcsec] largest RA * cos(dec) or Dec difference between them
+
+SOLUTIONS = {
+    "jpl_published": {
+        "label": "JPL published (VFCC17, no C40)",
+        "excluded_stations": ["C40"],
+        "weights": "vfcc17",
+        "outlier_rejection": True,
+    },
+    "neocc_published": {
+        "label": "NEOCC published (no time uncertainties)",
+        "excluded_stations": [],
+        "weights": "neocc_published",
+        "outlier_rejection": False,
+    },
+    "neocc_unpublished": {
+        "label": "NEOCC unpublished (time uncertainties)",
+        "excluded_stations": [],
+        "weights": "neocc_unpublished",
+        "outlier_rejection": False,
+    },
+}
+DATA_FORMATS = ("OBS80", "ADES")
+
+
+def check_solution(solution):
+    """Raise an error for an unknown solution name."""
+    if solution not in SOLUTIONS:
+        raise ValueError(f"Unknown orbit solution '{solution}' (use one of {list(SOLUTIONS)})")
+
+
+def orbit_solution_file_name(target, solution, data_format, suffix=""):
+    """Name of the JSON file of an orbit solution, e.g. 'tudat_orbit_solution_2023 VD3_neocc_published_ADES.json'."""
+    return f"tudat_orbit_solution_{target}_{solution}_{data_format}{suffix}.json"
+
+
+def lov_solutions_folder_name(target, solution, data_format):
+    """Name of the folder of the line of variations of an orbit solution."""
+    return f"tudat_lov_solutions_{target}_{solution}_{data_format}"
+
+
+#####################################################################
+#################   ASTROMETRY   ####################################
+#####################################################################
+
+
+def load_astrometry(solution, data_format, target):
+    """Tracking data and TDB interval of the astrometry of a solution, in the given format ("OBS80" or "ADES").
+
+    The weights are the VFCC17 weights computed by tudat; for the NEOCC solutions, they are replaced by the NEOCC weights
+    once the observation dataset is created (apply_solution_weights). The stations excluded by the solution are removed
+    from both formats, so that the two contain the same observations.
+    """
+    check_solution(solution)
+    excluded_stations = SOLUTIONS[solution]["excluded_stations"]
+    if data_format == "OBS80":
+        batch = BatchMPC()
+        batch.get_observations([target], use_mpc80_format=True)
+        if excluded_stations:
+            batch.filter(observatories_exclude=excluded_stations)
+        print(f"Loaded {len(batch.table)} MPC 80-column optical observations.", flush=True)
+        tracking_data, _ = optical_table_to_tracking_data(
+            batch.table,
+            add_weights=True,  # Veres weights
+            add_star_catalog_corrections=True,  # Correct for catalog biases
+        )
+    elif data_format == "ADES":
+        # As read_ades_data (parse_ades_file, then read_astropy_optical_data), with the excluded stations removed in
+        # between
+        ades_table = parse_ades_file(str(ADES_OBSERVATIONS_PATH))
+        if excluded_stations:
+            keep = np.array([str(station) not in excluded_stations for station in ades_table["observatory"]])
+            ades_table = ades_table[keep]
+        print(f"Loaded {len(ades_table)} ADES optical observations.", flush=True)
+        tracking_data, _ = read_astropy_optical_data(
+            ades_table,
+            in_degrees=False,
+            add_weights=True,  # Veres weights
+            add_star_catalog_corrections=True,  # Correct for catalog biases
+        )
+    else:
+        raise ValueError(f"Unknown data format '{data_format}' (use one of {DATA_FORMATS})")
+    first_epoch, last_epoch = get_tracking_data_epoch_bounds(tracking_data)
+    return tracking_data, float(first_epoch), float(last_epoch)
+
+
+#####################################################################
+#################   NEOCC WEIGHTS   #################################
+#####################################################################
+
+
+def utc_seconds_to_tdb(utc_seconds):
+    """Convert seconds since J2000 in UTC to seconds since J2000 in TDB."""
+    return time_representation.default_time_scale_converter().convert_time(
+        time_representation.utc_scale, time_representation.tdb_scale, utc_seconds)
+
+
+def read_neocc_published_rwo(path=NEOCC_PUBLISHED_RWO_PATH):
+    """Observations of a NEOCC (OrbFit) residual file: station, epoch, angles, uncertainties and selection.
+
+    Each record gives the UTC epoch as year, month and fraction of day, the right ascension (h, min, s) and declination
+    (deg, arcmin, arcsec), and for each of them the a-priori uncertainty (RMS, in arcsec on the sky) used in the fit, as
+    well as the selection flag (1: used in the fit, 0: rejected). There are no correlations.
+    """
+    rows = []
+    in_header = True
+    for line in Path(path).read_text().splitlines():
+        if in_header:
+            in_header = not line.startswith("END_OF_HEADER")
+            continue
+        if not line.strip() or line.startswith("!"):
+            continue
+        fields = line.split()
+        # The note column (after the observation type) is empty for some records
+        index = 3 if (fields[3].isdigit() and len(fields[3]) == 4) else 4
+        year, month, day = int(fields[index]), int(fields[index + 1]), float(fields[index + 2])
+        utc_seconds = (pd.Timestamp(year=year, month=month, day=1) + pd.to_timedelta(day - 1.0, unit="D")
+                       - pd.Timestamp("2000-01-01T12:00:00")).total_seconds()
+        hours, minutes, seconds = (float(value) for value in fields[index + 4:index + 7])
+        declination_field = fields[index + 12]
+        sign = -1.0 if declination_field.startswith("-") else 1.0
+        degrees, arcminutes, arcseconds = abs(float(declination_field)), float(fields[index + 13]), float(fields[index + 14])
+        rows.append({
+            "station": fields[-4],
+            "tdb_seconds": utc_seconds_to_tdb(utc_seconds),
+            "ra": np.deg2rad(15.0 * (hours + minutes / 60.0 + seconds / 3600.0)),
+            "dec": np.deg2rad(sign * (degrees + arcminutes / 60.0 + arcseconds / 3600.0)),
+            "sigma_ra": float(fields[index + 8]),
+            "sigma_dec": float(fields[index + 16]),
+            "correlation": 0.0,
+            "selected": fields[-2] == "1",
+        })
+    return check_weights_table(pd.DataFrame(rows), path)
+
+
+def read_neocc_unpublished_rwo_xml(path=NEOCC_UNPUBLISHED_RWO_PATH):
+    """Observations of the NEOCC (Aegis) ADES residual file with time uncertainties: post-fit uncertainties, residuals.
+
+    The post-fit uncertainties (localUse fields sigRA_post, sigDec_post, sigCorr_post) include the uncertainty of the
+    epoch of each observation, converted to an angular uncertainty along the sky motion.
+    """
+    rows = []
+    for optical in ElementTree.parse(path).getroot().iter("optical"):
+        local_use = optical.find("localUse")
+        # ADES times are UTC
+        utc_seconds = (pd.Timestamp(optical.findtext("obsTime")) - pd.Timestamp("2000-01-01T12:00:00Z")).total_seconds()
+        rows.append({
+            "station": optical.findtext("stn"),
+            "tdb_seconds": utc_seconds_to_tdb(utc_seconds),
+            "ra": np.deg2rad(float(optical.findtext("ra"))),
+            "dec": np.deg2rad(float(optical.findtext("dec"))),
+            "sigma_ra": float(local_use.findtext("sigRA_post")),
+            "sigma_dec": float(local_use.findtext("sigDec_post")),
+            "correlation": float(local_use.findtext("sigCorr_post")),
+            "selected": optical.findtext("selAst") == "A",
+            "res_ra": float(optical.findtext("resRA")),
+            "res_dec": float(optical.findtext("resDec")),
+            "chi": float(local_use.findtext("chi")),
+        })
+    return check_weights_table(pd.DataFrame(rows), path)
+
+
+def check_weights_table(table, path):
+    """Check that a table of NEOCC weights is not empty and has valid uncertainties and correlations."""
+    if table.empty:
+        raise ValueError(f"{path} contains no observations.")
+    if not ((table["sigma_ra"] > 0.0) & (table["sigma_dec"] > 0.0) & (table["correlation"].abs() < 1.0)).all():
+        raise ValueError(f"{path} contains invalid uncertainties or correlations.")
+    return table
+
+
+def angular_covariance_block(declination, sigma_ra, sigma_dec, correlation):
+    """Return the covariance of (RA, Dec) in rad^2, from on-sky uncertainties in rad and their correlation."""
+    cos_dec = np.cos(declination)
+    covariance = correlation * sigma_ra * sigma_dec / cos_dec
+    return np.array([[sigma_ra**2 / cos_dec**2, covariance], [covariance, sigma_dec**2]])
+
+
+def angular_weight_block(declination, sigma_ra, sigma_dec, correlation):
+    """Return the inverse of the covariance of (RA, Dec) in rad^-2, as an exactly symmetric matrix."""
+    cos_dec = np.cos(declination)
+    off_diagonal = -correlation * cos_dec / (sigma_ra * sigma_dec)
+    return np.array([
+        [cos_dec**2 / sigma_ra**2, off_diagonal],
+        [off_diagonal, 1.0 / sigma_dec**2],
+    ]) / (1.0 - correlation**2)
+
+
+def observation_epochs_and_stations(observation_dataset):
+    """Return the observation ids, epochs (as stored) and receiving stations of the active observations."""
+    data = observation_dataset.get_data(
+        observations.observation_query.active,
+        fields=("times", "observation_ids", "set_ids", "metadata"),
+        ordering="estimation",
+    )
+    stations = {
+        set_id: metadata["link_definition"].link_ends[observable_models_setup.links.receiver].reference_point
+        for set_id, metadata in data["metadata"].items()
+    }
+    return list(data["observation_ids"]), list(data["times"]), [stations[set_id] for set_id in data["set_ids"]]
+
+
+def match_observations(observation_dataset, table, source):
+    """Return a one-to-one mapping of observation id to table row, failing on anything that does not match."""
+    observation_ids, times, stations = observation_epochs_and_stations(observation_dataset)
+    if len(observation_ids) != len(table):
+        raise ValueError(f"The dataset has {len(observation_ids)} observations, but {source} has {len(table)}.")
+    matched_rows = {}
+    for observation_id, time, station in zip(observation_ids, times, stations):
+        candidates = table.loc[table["station"] == station]
+        if candidates.empty:
+            raise ValueError(f"{source} has no observations of station {station}.")
+        row_index = (candidates["tdb_seconds"] - float(time)).abs().idxmin()
+        row = table.loc[row_index]
+        ra, dec = observation_dataset.observation_value(observation_id)
+        time_difference = abs(row["tdb_seconds"] - float(time))
+        ra_difference = abs(np.angle(np.exp(1j * (row["ra"] - ra)))) * np.cos(dec) * ARCSEC_PER_RADIAN
+        dec_difference = abs(row["dec"] - dec) * ARCSEC_PER_RADIAN
+        if (time_difference > MATCH_TIME_TOLERANCE or ra_difference > MATCH_ANGLE_TOLERANCE
+                or dec_difference > MATCH_ANGLE_TOLERANCE):
+            raise ValueError(
+                f"Observation {observation_id} of station {station} does not match {source}: {time_difference:.3f} s, "
+                f'RA {ra_difference:.3f}", Dec {dec_difference:.3f}".')
+        if row_index in matched_rows.values():
+            raise ValueError(f"Two observations of station {station} match the same {source} record.")
+        matched_rows[observation_id] = row_index
+    return matched_rows, dict(zip(observation_ids, zip(times, stations)))
+
+
+def apply_solution_weights(solution, observation_dataset):
+    """Apply the weights and the rejections of a solution to an observation dataset.
+
+    Returns the table of NEOCC weights and the mapping of observation id to table row (None for "jpl_published", whose
+    VFCC17 weights are already set when the tracking data is loaded).
+    """
+    check_solution(solution)
+    weights = SOLUTIONS[solution]["weights"]
+    if weights == "vfcc17":
+        return None, None
+    if weights == "neocc_published":
+        table, source = read_neocc_published_rwo(), "the NEOCC published solution"
+    else:
+        table, source = read_neocc_unpublished_rwo_xml(), "the NEOCC solution with time uncertainties"
+    matched_rows, epochs_and_stations = match_observations(observation_dataset, table, source)
+
+    expected_covariances = {}
+    for observation_id, row_index in matched_rows.items():
+        row = table.loc[row_index]
+        declination = observation_dataset.observation_value(observation_id)[1]
+        sigma_ra, sigma_dec = row["sigma_ra"] / ARCSEC_PER_RADIAN, row["sigma_dec"] / ARCSEC_PER_RADIAN
+        observation_dataset.set_weight_block(
+            [observation_id], [observation_id],
+            angular_weight_block(declination, sigma_ra, sigma_dec, row["correlation"]),
+        )
+        expected_covariances[observation_id] = angular_covariance_block(
+            declination, sigma_ra, sigma_dec, row["correlation"])
+    # The stored weights must return the covariances that they were built from
+    vector_data = observation_dataset.observation_vector_data(include_rejected=True)
+    for observation_id, expected_covariance in expected_covariances.items():
+        covariance = np.asarray(vector_data.inverse_weight_matrix_for_observation(observation_id))
+        if not np.allclose(covariance, expected_covariance, rtol=1.0e-8, atol=0.0):
+            raise RuntimeError(f"The stored weight of observation {observation_id} does not match its covariance.")
+
+    # Observations rejected by NEOCC: each is selected by its (exact) epoch, and the selection is checked to contain
+    # only that observation
+    rejected = [(observation_id, *epochs_and_stations[observation_id]) for observation_id, row_index
+                in matched_rows.items() if not table.loc[row_index, "selected"]]
+    for observation_id, time, station in rejected:
+        number_rejected = len(observation_dataset.get_observation_ids(observations.observation_query.rejected))
+        observation_dataset.reject_observations(
+            observations.observation_query.time == time, reason=f"Rejected in {source}")
+        if len(observation_dataset.get_observation_ids(observations.observation_query.rejected)) != number_rejected + 1:
+            raise RuntimeError(f"Rejecting the NEOCC outlier {observation_id} ({station}) did not reject exactly one "
+                               "observation.")
+    print(f"Applied the weights of {source} to {len(matched_rows)} observations; rejected as in NEOCC: "
+          f"{[station for _, _, station in rejected]}.", flush=True)
+    return table, matched_rows
+
+
+#####################################################################
+#################   SETTINGS   ######################################
+#####################################################################
+
+# Orbit solution to compute, from both the MPC 80-column and the ADES astrometry (see the definitions above):
+# "jpl_published" (no C40, VFCC17 weights by tudat, no time uncertainties), "neocc_published" (all observations, weights
+# and rejections of the NEOCC published solution, no time uncertainties) or "neocc_unpublished" (all observations,
+# NEOCC weights with time uncertainties)
+SOLUTION = "neocc_unpublished"
+check_solution(SOLUTION)
+DATASET_LABEL = f"MPC astrometry, {SOLUTIONS[SOLUTION]['label']}" # completed in main with the data format
+FORMAT_NAMES = {"OBS80": "80-column times", "ADES": "ADES times"}
+# Compare each solution with the Aegis orbit (and its residuals, for "neocc_unpublished"), and save it at its epoch
+COMPARE_WITH_AEGIS = True
+AEGIS_ORBIT_PATH = Path(__file__).with_name("2023VD3.orb")
+GAUSS_GRAVITATIONAL_CONSTANT = 0.01720209895 # [au^(3/2)/day] defines the Aegis elements
+AEGIS_ELEMENT_NAMES = ("a [au]", "e sin(LP)", "e cos(LP)", "tan(i/2) sin(LN)", "tan(i/2) cos(LN)", "mean long. [deg]")
 CLOSE_APPROACH_UTC = pd.Timestamp("2023-11-08T17:43:00") # Earth close approach, marked in the residual figures
 CLOSE_APPROACH_UTC = pd.Timestamp("2034-11-09T17:55:00")
 # We reject these 6 observations due to high residuals (They are recovered when including time uncertainties)
@@ -45,6 +382,13 @@ GLOBAL_FRAME_ORIGIN = "SSB"
 PROPAGATION_CENTRAL_BODY = "Sun"
 HORIZONS_ORIGIN = "500@10"
 FRAME_ORIENTATION = "J2000"
+
+# Source of the target's reference trajectory (initial ephemeris and orbit-difference plots):
+# "bsp" reads the SPK file of the target, "horizons" queries JPL Horizons
+REFERENCE_EPHEMERIS_SOURCE = "bsp"
+TARGET_SPICE_ID = "54402984"
+TARGET_BSP_PATH = Path(__file__).with_name(f"{TARGET_SPICE_ID}.bsp")
+TARGET_BSP_EPHEMERIS_STEP = 3600.0 # [s] step in sampling the target BSP, as REFERENCE_EPHEMERIS_STEP for Horizons
 
 REFERENCE_EPHEMERIS_STEP = "1h" # step in querying ephemeris from Horizons
 PROPAGATION_BUFFER = 2.0 * 31.0 * constants.JULIAN_DAY # buffer of the environment (ephemerides) around the epochs used
@@ -70,13 +414,15 @@ ORBIT_COMPARISON_EPOCHS = 300 # number of epochs at which to compare orbits
 ORBIT_COMPARISON_MARGIN = 5.0 * constants.JULIAN_DAY
 
 # Estimated orbit at the epoch of the JPL orbit solution, read by target_plane.py for the close approach analysis
-ORBIT_SOLUTION_PATH = Path(__file__).with_name(f"tudat_orbit_solution_{TARGET}.json")
+# The data format (OBS80 or ADES) is appended to the stem of this name by export_orbit_solution
+ORBIT_SOLUTION_PATH = Path(__file__).with_name(orbit_solution_file_name(TARGET, SOLUTION, ""))
 ELEMENT_NAMES = ("a", "e", "i", "w", "om", "ma")
 
 # Line of variations (LOV): LOV_STEPS_PER_SIDE solutions on each side of the nominal, LOV_STEP_SIZE_IN_SIGMA standard
 # deviations apart, so that 2 * LOV_STEPS_PER_SIDE + 1 solutions (nominal included) cover +-LOV_STEPS_PER_SIDE *
 # LOV_STEP_SIZE_IN_SIGMA sigma. The LOV is sampled for the datasets in LOV_DATASETS ("OBS80" and/or "ADES").
-LOV_DATASETS = ("OBS80",)
+LOV_DATASETS = ("OBS80","ADES")
+COMPUTE_LOV = True # False only estimates (and saves) the nominal solutions
 LOV_STEPS_PER_SIDE = 10
 LOV_STEP_SIZE_IN_SIGMA = 0.3
 LOV_MAXIMUM_ITERATIONS = 5 # iterations of each constrained differential correction
@@ -84,7 +430,7 @@ LOV_MAXIMUM_ITERATIONS = 5 # iterations of each constrained differential correct
 LOV_LENGTH_SCALE = constants.ASTRONOMICAL_UNIT # [m]
 LOV_TIME_SCALE = constants.JULIAN_DAY # [s]
 # One folder per dataset (the dataset name is appended), with one JSON file per LOV solution, read by the target plane script
-LOV_SOLUTIONS_FOLDER = Path(__file__).with_name(f"tudat_lov_solutions_{TARGET}")
+LOV_SOLUTIONS_FOLDER = Path(__file__).with_name(lov_solutions_folder_name(TARGET, SOLUTION, ""))
 
 # The 16 SB441-N16 perturbers used by JPL for asteroid orbit determination. Their ephemerides and
 # gravitational parameters are read from the SB441-N16 and gm_de440 kernels (see SB441_N16_KERNELS).
@@ -110,35 +456,6 @@ ASTEROID_PERTURBERS = [
 # https://ssd.jpl.nasa.gov/ftp/eph/small_bodies/asteroids_de441/ and
 # https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/ into the tudat SPICE kernel folder.
 SB441_N16_KERNELS = ("sb441-n16.bsp", "gm_de440.tpc")
-
-#####################################################################
-#################   RETRIEVE/PROCESS DATA    ########################
-#####################################################################
-
-
-def load_mpc_astrometry():
-    """Load the MPC astrometry and its TDB interval."""
-    batch = BatchMPC()
-    batch.get_observations([TARGET], use_mpc80_format=True)
-    batch.filter(observatories_exclude=LIST_OBS_CODES_TO_EXCLUDE)
-
-    print(f"Loaded {len(batch.table)} MPC optical observations.", flush=True)
-    tracking_data, _ = optical_table_to_tracking_data(
-        batch.table,
-        add_weights=True, # Veres weights
-        add_star_catalog_corrections=True, # Correct for catalog biases
-    )
-    first_epoch, last_epoch = get_tracking_data_epoch_bounds(tracking_data)
-    return tracking_data, float(first_epoch), float(last_epoch)
-
-
-def load_mpc_ades_astrometry():
-    tracking_data, _ = read_ades_data(
-        file_path = ADES_OBSERVATIONS_PATH,
-        add_weights = True,
-        add_star_catalog_corrections=True)
-    first_epoch, last_epoch = get_tracking_data_epoch_bounds(tracking_data)
-    return tracking_data, float(first_epoch), float(last_epoch)
 
 #####################################################################
 #################   CREATE ENVIRONMENT   ############################
@@ -214,9 +531,15 @@ def create_bodies(first_epoch, final_epoch):
     )
 
     body_settings.add_empty_settings(TARGET)
-    body_settings.get(TARGET).ephemeris_settings = environment_setup.ephemeris.tabulated(
-        load_horizons_reference_state_history(first_epoch, final_epoch),
-        PROPAGATION_CENTRAL_BODY, FRAME_ORIENTATION )
+    if REFERENCE_EPHEMERIS_SOURCE == "bsp":
+        # The estimator requires a tabulated ephemeris for the propagated body, so the BSP is sampled
+        body_settings.get(TARGET).ephemeris_settings = environment_setup.ephemeris.interpolated_spice(
+            float(first_epoch), float(final_epoch), TARGET_BSP_EPHEMERIS_STEP, PROPAGATION_CENTRAL_BODY,
+            FRAME_ORIENTATION, interpolators.lagrange_interpolation(8), TARGET_SPICE_ID)
+    else:
+        body_settings.get(TARGET).ephemeris_settings = environment_setup.ephemeris.tabulated(
+            load_horizons_reference_state_history(first_epoch, final_epoch),
+            PROPAGATION_CENTRAL_BODY, FRAME_ORIENTATION )
     for number, _ in ASTEROID_PERTURBERS:
         body_name = str(number)
         spice_id = spice.asteroid_spice_id(number)
@@ -390,17 +713,20 @@ def perform_estimation(
     observation_dataset = observations.create_observation_dataset_from_tracking_data(
         tracking_data, bodies, apply_corrections=True)
 
-    # Use the installed Horizons ephemeris before propagation to compute prefit
-    # and possibly reject outliers above a given sigma limit.
-    simulators = observations_simulation_settings.create_observation_simulators(
-        observation_model_settings(observation_dataset), bodies)
-    observations.compute_residuals_and_dependent_variables(observation_dataset, simulators, bodies)
-    observation_dataset.reject_observations(
-        observations.observation_query.active,
-        sigma_limit=3, reason="Horizons prefit residual > 3σ")
-    print(
-        f"Horizons prefit rejection: {observation_dataset.get_observation_ids(observations.observation_query.rejected)} "
-        f"out of {len(observation_dataset.get_observation_ids())} observations (prefit >3σ).", flush=True)
+    # Weights and rejections of the NEOCC solutions (the VFCC17 weights of "jpl_published" are set when loading)
+    post_fit, matched_rows = apply_solution_weights(SOLUTION, observation_dataset)
+    if SOLUTIONS[SOLUTION]["outlier_rejection"]:
+        # Use the installed Horizons ephemeris before propagation to compute prefit
+        # and possibly reject outliers above a given sigma limit.
+        simulators = observations_simulation_settings.create_observation_simulators(
+            observation_model_settings(observation_dataset), bodies)
+        observations.compute_residuals_and_dependent_variables(observation_dataset, simulators, bodies)
+        observation_dataset.reject_observations(
+            observations.observation_query.active,
+            sigma_limit=3, reason="Horizons prefit residual > 3σ")
+        print(
+            f"Horizons prefit rejection: {observation_dataset.get_observation_ids(observations.observation_query.rejected)} "
+            f"out of {len(observation_dataset.get_observation_ids())} observations (prefit >3σ).", flush=True)
     observation_dataset.remove_rejected_observations()
 
     print("Initializing the estimator and propagating variational equations.", flush=True)
@@ -418,12 +744,13 @@ def perform_estimation(
     )
     estimation_input = estimation_analysis.EstimationInput(
         observation_dataset=observation_dataset,
+        # For the NEOCC solutions, the selection of NEOCC is kept: no outlier rejection during the fit
         outlier_rejection_settings=estimation_analysis.carpino_outlier_rejection_settings(
             chi2_rejection_threshold=9.0,
             chi2_recovery_threshold=4.0,
             maximum_rejected_fraction=1.0,
             first_iteration_with_rejection=1,
-        ),
+        ) if SOLUTIONS[SOLUTION]["outlier_rejection"] else None,
         convergence_checker=estimation_analysis.estimation_convergence_checker(
             maximum_iterations=NUMBER_OF_ESTIMATION_ITERATIONS,
             minimum_residual_change=MINIMUM_RMS_RESIDUAL_CHANGE,
@@ -445,7 +772,8 @@ def perform_estimation(
         flush=True,
     )
     # The parameter set, bodies and propagator settings are also returned, for the sampling of the line of variations
-    return output, observation_dataset, estimator, parameters_to_estimate, bodies, propagator_settings
+    return (output, observation_dataset, estimator, parameters_to_estimate, bodies, propagator_settings, post_fit,
+            matched_rows)
 
 
 #####################################################################
@@ -490,7 +818,9 @@ def residual_table(output, observation_dataset):
         for set_id, metadata in data["metadata"].items()
     }
     epochs = np.array([float(epoch) for epoch in data["times"]])[scalar_events]
+    vector_data = observation_dataset.observation_vector_data(include_rejected=True)
     table = pd.DataFrame({
+        "observation_id": [observation_id for observation_id, _ in data["scalar_components"]],
         "epoch": epochs,
         "year": epoch_to_year(epochs),
         "date_utc": epoch_to_utc_date(epochs),
@@ -500,7 +830,12 @@ def residual_table(output, observation_dataset):
             output, observation_dataset.observation_vector_data(include_rejected=True), data["scalar_components"]),
         "weight": np.asarray(data["weight_diagonal"]).reshape(-1),
     })
-    table["normalized"] = table["residual"].to_numpy() * np.sqrt(table["weight"].to_numpy())
+    # With correlated components, the marginal uncertainty is not the inverse root of the diagonal weight
+    table["sigma"] = [
+        np.sqrt(np.asarray(vector_data.inverse_weight_matrix_for_observation(observation_id))[component, component])
+        for observation_id, component in data["scalar_components"]
+    ]
+    table["normalized"] = table["residual"].to_numpy() / table["sigma"].to_numpy()
     return table
 
 
@@ -516,18 +851,18 @@ def last_state_history(output):
     return output.simulation_results_per_iteration[-1].dynamics_results.state_history_float
 
 
-def scatter_by_station(axis, panel, column):
+def scatter_by_station(axis, panel, column, x_column="date_utc"):
     """Plot the ten busiest stations, drawing the grey remainder first."""
     # Stable ties retain Counter's first-occurrence ordering and station colours.
     counts = panel["station"].value_counts(sort=False).sort_values(ascending=False, kind="stable")
     top_labels = counts.index[:10]
     other = panel.loc[~panel["station"].isin(top_labels)]
     if not other.empty:
-        axis.scatter(other["date_utc"], other[column], s=9, alpha=0.55, color="lightgrey", label=f"Other ({len(other)})")
+        axis.scatter(other[x_column], other[column], s=9, alpha=0.55, color="lightgrey", label=f"Other ({len(other)})")
     colors = plt.get_cmap("tab10")
     for index, station in enumerate(top_labels):
         selected = panel.loc[panel["station"] == station]
-        axis.scatter(selected["date_utc"], selected[column], s=11, alpha=0.8,
+        axis.scatter(selected[x_column], selected[column], s=11, alpha=0.8,
                      color=colors(index), label=f"{station} ({len(selected)})")
 
 
@@ -628,6 +963,16 @@ def orbit_comparison_epochs(output):
     )
 
 
+def reference_states_at(epochs):
+    """Return the heliocentric reference states used for the orbit comparisons."""
+    if REFERENCE_EPHEMERIS_SOURCE == "bsp":
+        return np.array([
+            spice.get_body_cartesian_state_at_epoch(TARGET_SPICE_ID, "Sun", FRAME_ORIENTATION, "NONE", epoch)
+            for epoch in epochs
+        ])
+    return horizons_states_at(epochs)
+
+
 def horizons_states_at(epochs):
     """Query the Horizons states used for the orbit comparisons."""
     print(f"Querying Horizons at {len(epochs)} epochs for orbit-difference plots...", flush=True)
@@ -650,16 +995,16 @@ def show_or_save_figures():
         plt.show()
 
 
-def plot_results(output, estimator, residuals):
-    """Plot the residual table and interpolated orbit comparison."""
+def plot_results(output, estimator, residuals, track_residuals):
+    """Plot the integration time steps, the residual table, the residuals along and across the sky motion, and the
+    R/S/W orbit difference with respect to Horizons."""
+    print("Creating time-step and residual figures...", flush=True)
     plot_time_steps(output)
-    epochs = orbit_comparison_epochs(output)
-    horizons_states = horizons_states_at(epochs)
-    print("Creating residual and orbit-difference figures...", flush=True)
     plot_residuals(residuals)
-    differences, sigmas = orbit_difference_rsw(output, estimator, epochs, horizons_states)
+    plot_track_residuals_versus_rate(track_residuals)
+    epochs = orbit_comparison_epochs(output)
+    differences, sigmas = orbit_difference_rsw(output, estimator, epochs, reference_states_at(epochs))
     plot_orbit_difference(epoch_to_year(epochs), differences, sigmas)
-    show_or_save_figures()
 
 def load_ades_observation_info(path):
     """Return the station, UTC date, angles [rad], original format and time precision (precTime) of each observation.
@@ -923,7 +1268,7 @@ def export_orbit_solution(output, estimator, jpl, orbit_solution_path: str, appe
               f"{np.rad2deg(jpl['elements'][index]):24.16f} {difference:12.3f} mas")
 
     # Comparison of the heliocentric state with Horizons, in the radial/along-track/cross-track frame
-    horizons_state = horizons_states_at([epoch])[0]
+    horizons_state = reference_states_at([epoch])[0]
     rotation = inertial_to_rsw_rotation_matrix(horizons_state)
     position_difference = rotation @ (heliocentric_state[:3] - horizons_state[:3])
     velocity_difference = rotation @ (heliocentric_state[3:] - horizons_state[3:])
@@ -956,6 +1301,8 @@ def export_orbit_solution(output, estimator, jpl, orbit_solution_path: str, appe
         "A1": 0.0,
         "A2": 0.0,
         "heliocentric_state_j2000": [float(value) for value in heliocentric_state],
+        # Formal covariance of the heliocentric J2000 (equatorial) Cartesian state above, at the same epoch [m, m/s]
+        "covariance_heliocentric_state_j2000": np.asarray(propagated_covariance)[:6, :6].tolist(),
     }
 
     ORBIT_SOLUTION_PATH = orbit_solution_path.with_name(
@@ -1124,7 +1471,14 @@ def export_lov_solutions(lov_points, bodies, propagator_settings, estimation_epo
     folder.mkdir(exist_ok=True)
     summary = []
     for point in lov_points:
-        heliocentric_state = propagate_to_epoch(bodies, point["state"], estimation_epoch, epoch)
+        if point["index"] == 0:
+            # Nominal solution: the covariance is also propagated to the epoch of the files, to be mapped on the
+            # target plane together with the LOV (variational equations, so only for this solution)
+            heliocentric_state, propagated_covariance = propagate_to_epoch(
+                bodies, point["state"], estimation_epoch, epoch, initial_covariance=np.asarray(point["covariance"]))
+        else:
+            heliocentric_state = propagate_to_epoch(bodies, point["state"], estimation_epoch, epoch)
+            propagated_covariance = None
         elements = heliocentric_ecliptic_elements(heliocentric_state, epoch, sun_gravitational_parameter)
         solution = {
             "target": TARGET,
@@ -1162,6 +1516,9 @@ def export_lov_solutions(lov_points, bodies, propagator_settings, estimation_epo
                 "weak_sigma_scaled": point["weak_sigma_scaled"],
             },
         }
+        if propagated_covariance is not None:
+            # Formal covariance of the heliocentric J2000 (equatorial) Cartesian state, at the epoch of the file [m, m/s]
+            solution["covariance_heliocentric_state_j2000"] = np.asarray(propagated_covariance)[:6, :6].tolist()
         path = folder / f"lov_{point['index']:+03d}.json"
         path.write_text(json.dumps(solution, indent=2))
         summary.append({"index": int(point["index"]), "sigma_lov": float(point["sigma_lov"]), "file": path.name,
@@ -1198,59 +1555,373 @@ def plot_lov(lov_points, appendix_str):
     figure.tight_layout()
 
 
+def observation_stations(observation_dataset):
+    """Return the observation ids and epochs of the active observations, and their receiving stations."""
+    data = observation_dataset.get_data(
+        observations.observation_query.active,
+        fields=("times", "observation_ids", "set_ids", "metadata"),
+        ordering="estimation",
+    )
+    stations = {
+        set_id: metadata["link_definition"].link_ends[observable_models_setup.links.receiver].reference_point
+        for set_id, metadata in data["metadata"].items()
+    }
+    return (
+        list(data["observation_ids"]),
+        np.array([float(epoch) for epoch in data["times"]]),
+        [stations[set_id] for set_id in data["set_ids"]],
+    )
+
+
+def compare_with_aegis(residuals, observation_dataset, post_fit, matched_rows):
+    """Compare the on-sky residuals and the chi of every observation with the Aegis values."""
+    vector_data = observation_dataset.observation_vector_data(include_rejected=True)
+    rows = []
+    for observation_id, panel in residuals.groupby("observation_id", sort=False):
+        row = post_fit.loc[matched_rows[observation_id]]
+        residual = panel.sort_values("component")["residual"].to_numpy()
+        covariance = np.asarray(vector_data.inverse_weight_matrix_for_observation(observation_id))
+        cos_dec = np.cos(observation_dataset.observation_value(observation_id)[1])
+        rows.append({
+            "station": row["station"],
+            "res_ra": residual[0] * cos_dec * ARCSEC_PER_RADIAN,
+            "res_dec": residual[1] * ARCSEC_PER_RADIAN,
+            "aegis_res_ra": row["res_ra"],
+            "aegis_res_dec": row["res_dec"],
+            "chi": np.sqrt(residual @ np.linalg.solve(covariance, residual)),
+            "aegis_chi": row["chi"],
+        })
+    comparison = pd.DataFrame(rows)
+    rms = lambda values: np.sqrt(np.mean(np.square(values)))
+    print(f"\nComparison with Aegis ({len(comparison)} observations), RMS [arcsec]:")
+    print(f"  {'':8} {'tudat':>8} {'Aegis':>8} {'tudat - Aegis':>14}")
+    for name, column in (("RA*cos", "res_ra"), ("Dec", "res_dec")):
+        print(f"  {name:8} {rms(comparison[column]):8.4f} {rms(comparison['aegis_' + column]):8.4f} "
+              f"{rms(comparison[column] - comparison['aegis_' + column]):14.4f}")
+    print(f"  chi: tudat RMS {rms(comparison['chi']):.4f}, Aegis RMS {rms(comparison['aegis_chi']):.4f}, "
+          f"largest tudat - Aegis {(comparison['chi'] - comparison['aegis_chi']).abs().max():.4f}")
+    return comparison
+
+
+def compute_sky_rates(observation_dataset):
+    """Compute the sky motion at each observation, from the observed angles of the station that made it.
+
+    Observations of one station closer than TRACKLET_MAXIMUM_GAP form a tracklet, so that the rates include the parallax
+    of that station. Each tracklet is fitted with a quadratic in time, or a line when it has fewer than four observations.
+
+    Returns one row per observation: ra_dot and dec_dot in rad/s, ra_dot_sky (ra_dot * cos(dec)) and the total rate in arcsec/s.
+    """
+    observation_ids, epochs, stations = observation_stations(observation_dataset)
+    table = pd.DataFrame({"observation_id": observation_ids, "epoch": epochs, "station": stations})
+    angles = np.array([observation_dataset.observation_value(observation_id) for observation_id in observation_ids],
+                      dtype=float)
+    table["ra"], table["dec"] = np.unwrap(angles[:, 0]), angles[:, 1]
+    table = table.sort_values("epoch", kind="stable").reset_index(drop=True)
+    table["ra_dot"], table["dec_dot"] = np.nan, np.nan
+    for station, station_rows in table.groupby("station", sort=False):
+        tracklets = (station_rows["epoch"].diff() > TRACKLET_MAXIMUM_GAP).cumsum()
+        for _, tracklet in station_rows.groupby(tracklets):
+            if len(tracklet) < 2:
+                raise ValueError(f"Station {station} has an isolated observation, whose rates cannot be computed.")
+            degree = 2 if len(tracklet) >= 4 else 1
+            times = tracklet["epoch"].to_numpy() - tracklet["epoch"].mean()
+            for angle, rate in (("ra", "ra_dot"), ("dec", "dec_dot")):
+                polynomial = np.polyfit(times, tracklet[angle].to_numpy(), degree)
+                table.loc[tracklet.index, rate] = np.polyval(np.polyder(polynomial), times)
+    table["ra_dot_sky"] = table["ra_dot"] * np.cos(table["dec"])
+    table["rate"] = np.hypot(table["ra_dot_sky"], table["dec_dot"]) * ARCSEC_PER_RADIAN
+    return table
+
+
+def compute_along_cross_track_directions(sky_rates):
+    """Return unit vectors (RA * cos(dec), Dec) along the sky motion, and 90 deg counterclockwise from it (east to north)."""
+    along_track = np.column_stack([sky_rates["ra_dot_sky"], sky_rates["dec_dot"]]) / (
+        sky_rates["rate"].to_numpy()[:, None] / ARCSEC_PER_RADIAN
+    )
+    cross_track = np.column_stack([-along_track[:, 1], along_track[:, 0]])
+    return along_track, cross_track
+
+
+def project_residuals_on_track(residuals, sky_rates, along_track, cross_track):
+    """Project the on-sky residuals of each observation on the along-track and cross-track directions, in arcsec."""
+    components = residuals.pivot(index="observation_id", columns="component", values="residual")
+    observations = residuals.drop_duplicates("observation_id").set_index("observation_id")
+    table = sky_rates[["observation_id", "epoch", "station", "rate"]].copy()
+    table["year"] = observations.loc[table["observation_id"], "year"].to_numpy()
+    table["date_utc"] = observations.loc[table["observation_id"], "date_utc"].to_numpy()
+    on_sky = np.column_stack([
+        components.loc[table["observation_id"], 0].to_numpy() * np.cos(sky_rates["dec"]),
+        components.loc[table["observation_id"], 1].to_numpy(),
+    ]) * ARCSEC_PER_RADIAN
+    table["along_track"] = np.sum(on_sky * along_track, axis=1)
+    table["cross_track"] = np.sum(on_sky * cross_track, axis=1)
+    return table
+
+
+def plot_track_residuals_versus_rate(track_residuals):
+    """Plot the along-track and cross-track residuals against the rate of motion."""
+    figure, axes = plt.subplots(2, 1, figsize=(11.7, 8.5), sharex=True, squeeze=False)
+    figure.suptitle(f"{DATASET_LABEL}: residuals along and across the sky motion")
+    for axis, column, name in zip(axes[:, 0], ("along_track", "cross_track"), ("Along-track", "Cross-track")):
+        scatter_by_station(axis, track_residuals, column, x_column="rate")
+        axis.set_xscale("log")
+        axis.set_ylabel(f"{name} residual [arcsec]")
+        axis.set_title(f"RMS = {np.sqrt(np.mean(track_residuals[column].to_numpy()**2)):.4g} arcsec")
+        axis.legend(loc="best", fontsize=7)
+    finish_figure(figure, axes, xlabel="Rate of motion [arcsec/s]")
+
+
+def load_aegis_orbit(path):
+    """Read the epoch, equinoctial elements and covariance of the first record of an Aegis OEF orbit file."""
+    time_scale_converter = time_representation.default_time_scale_converter()
+    elements, epoch, covariance_entries = None, None, []
+    for line in Path(path).read_text().splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[0] == "EQU":
+            if elements is not None:
+                break
+            elements = np.array([float(value) for value in fields[1:7]])
+        elif fields[0] == "MJD" and epoch is None:
+            if fields[2] != "TDT":
+                raise ValueError(f"Unexpected time scale in {path}: {fields[2]}.")
+            tt_seconds = (float(fields[1]) - 51544.5) * constants.JULIAN_DAY
+            epoch = time_scale_converter.convert_time(
+                time_representation.tt_scale, time_representation.tdb_scale, tt_seconds)
+        elif fields[0] == "COV":
+            covariance_entries.extend(float(value) for value in fields[1:])
+    if elements is None or epoch is None or len(covariance_entries) != 21:
+        raise ValueError(f"{path} does not contain a complete equinoctial orbit record.")
+    # The file lists the upper triangle row by row
+    covariance = np.zeros((6, 6))
+    covariance[np.triu_indices(6)] = covariance_entries
+    covariance = covariance + covariance.T - np.diag(np.diag(covariance))
+    return {"epoch": epoch, "elements": elements, "covariance": covariance}
+
+
+def equinoctial_frame_vectors(p, q):
+    """Return the in-plane unit vectors of the equinoctial frame."""
+    scale = 1.0 + p**2 + q**2
+    return (np.array([1.0 - p**2 + q**2, 2.0 * p * q, -2.0 * p]) / scale,
+            np.array([2.0 * p * q, 1.0 + p**2 - q**2, 2.0 * q]) / scale)
+
+
+def equinoctial_to_cartesian(elements):
+    """Convert (a, e sin(LP), e cos(LP), tan(i/2) sin(LN), tan(i/2) cos(LN), mean long. [deg]) to a state in au, au/day."""
+    a, h, k, p, q, mean_longitude = elements
+    mean_longitude = np.deg2rad(mean_longitude)
+    eccentric_longitude = mean_longitude
+    for _ in range(50):
+        eccentric_longitude -= (
+            eccentric_longitude + h * np.cos(eccentric_longitude) - k * np.sin(eccentric_longitude) - mean_longitude
+        ) / (1.0 - h * np.sin(eccentric_longitude) - k * np.cos(eccentric_longitude))
+    sin_f, cos_f = np.sin(eccentric_longitude), np.cos(eccentric_longitude)
+    b = 1.0 / (1.0 + np.sqrt(1.0 - h**2 - k**2))
+    mean_motion = GAUSS_GRAVITATIONAL_CONSTANT / a**1.5
+    radius = a * (1.0 - k * cos_f - h * sin_f)
+    x = a * ((1.0 - h**2 * b) * cos_f + h * k * b * sin_f - k)
+    y = a * ((1.0 - k**2 * b) * sin_f + h * k * b * cos_f - h)
+    x_rate = a**2 * mean_motion / radius * (h * k * b * cos_f - (1.0 - h**2 * b) * sin_f)
+    y_rate = a**2 * mean_motion / radius * ((1.0 - k**2 * b) * cos_f - h * k * b * sin_f)
+    f, g = equinoctial_frame_vectors(p, q)
+    return np.concatenate([x * f + y * g, x_rate * f + y_rate * g])
+
+
+def cartesian_to_equinoctial(state):
+    """Convert a state in au, au/day to the element set of :func:`equinoctial_to_cartesian`."""
+    gravitational_parameter = GAUSS_GRAVITATIONAL_CONSTANT**2
+    position, velocity = state[:3], state[3:]
+    radius = np.linalg.norm(position)
+    a = 1.0 / (2.0 / radius - velocity @ velocity / gravitational_parameter)
+    angular_momentum = np.cross(position, velocity)
+    normal = angular_momentum / np.linalg.norm(angular_momentum)
+    p, q = normal[0] / (1.0 + normal[2]), -normal[1] / (1.0 + normal[2])
+    f, g = equinoctial_frame_vectors(p, q)
+    eccentricity_vector = np.cross(velocity, angular_momentum) / gravitational_parameter - position / radius
+    k, h = eccentricity_vector @ f, eccentricity_vector @ g
+    x, y = position @ f, position @ g
+    b = 1.0 / (1.0 + np.sqrt(1.0 - h**2 - k**2))
+    scale = a * np.sqrt(1.0 - h**2 - k**2)
+    sin_f = h + ((1.0 - h**2 * b) * y - h * k * b * x) / scale
+    cos_f = k + ((1.0 - k**2 * b) * x - h * k * b * y) / scale
+    eccentric_longitude = np.arctan2(sin_f, cos_f)
+    mean_longitude = eccentric_longitude + h * cos_f - k * sin_f
+    return np.array([a, h, k, p, q, np.rad2deg(mean_longitude) % 360.0])
+
+
+def equinoctial_difference(elements, reference_elements):
+    """Subtract two equinoctial element sets, wrapping the mean longitude to [-180, 180) deg."""
+    difference = elements - reference_elements
+    difference[5] = (difference[5] + 180.0) % 360.0 - 180.0
+    return difference
+
+
+def state_at_epoch(output, epoch):
+    """Return the heliocentric J2000 state of the last evaluated iteration, in SI units."""
+    state_interpolator = interpolators.create_one_dimensional_vector_interpolator(
+        last_state_history(output), interpolators.lagrange_interpolation(8)
+    )
+    return np.asarray(state_interpolator.interpolate(epoch))
+
+
+def compare_orbit_with_aegis(output, estimator, aegis):
+    """Compare the estimated orbit and its uncertainty with the Aegis solution, at the Aegis epoch."""
+    epoch = aegis["epoch"]
+    rotation = spice.compute_rotation_matrix_between_frames(FRAME_ORIENTATION, "ECLIPJ2000", epoch)
+    state_rotation = np.block([[rotation, np.zeros((3, 3))], [np.zeros((3, 3)), rotation]])
+    astronomical_unit = constants.ASTRONOMICAL_UNIT
+    si_to_au = np.diag([1.0 / astronomical_unit] * 3 + [constants.JULIAN_DAY / astronomical_unit] * 3)
+    to_ecliptic_au = si_to_au @ state_rotation
+
+    # Estimated state and covariance, in the Aegis frame and units
+    state = to_ecliptic_au @ state_at_epoch(output, epoch)
+    state_covariance = to_ecliptic_au @ np.asarray(estimation_analysis.propagate_covariance(
+        output.covariance, estimator.state_transition_interface, [epoch],
+    )[epoch]) @ to_ecliptic_au.T
+    elements = cartesian_to_equinoctial(state)
+    jacobian = np.zeros((6, 6))
+    for index, step in enumerate((1.0e-7,) * 3 + (1.0e-9,) * 3):
+        perturbation = np.zeros(6)
+        perturbation[index] = step
+        jacobian[:, index] = equinoctial_difference(
+            cartesian_to_equinoctial(state + perturbation), cartesian_to_equinoctial(state - perturbation)
+        ) / (2.0 * step)
+    covariance = jacobian @ state_covariance @ jacobian.T
+
+    difference = equinoctial_difference(elements, aegis["elements"])
+    aegis_sigma = np.sqrt(np.diag(aegis["covariance"]))
+    sigma = np.sqrt(np.diag(covariance))
+    print(f"\nOrbit at the Aegis epoch ({time_representation.DateTime.from_epoch(epoch).to_iso_string()[:19]} TDB), "
+          f"heliocentric mean ecliptic J2000:")
+    print(f"  {'':17} {'tudat':>16} {'Aegis':>16} {'tudat - Aegis':>14} {'tudat 1-sigma':>14} "
+          f"{'Aegis 1-sigma':>14} {'diff/Aegis':>11}")
+    for index, name in enumerate(AEGIS_ELEMENT_NAMES):
+        print(f"  {name:17} {elements[index]:16.10f} {aegis['elements'][index]:16.10f} {difference[index]:14.3e} "
+              f"{sigma[index]:14.3e} {aegis_sigma[index]:14.3e} {difference[index] / aegis_sigma[index]:11.3f}")
+    print(f"  Mahalanobis distance: {np.sqrt(difference @ np.linalg.solve(aegis['covariance'], difference)):.3f} "
+          f"(Aegis covariance), {np.sqrt(difference @ np.linalg.solve(covariance, difference)):.3f} (tudat covariance)")
+
+    # State difference and uncertainties in the radial/along-track/cross-track frame of the Aegis orbit
+    aegis_state = equinoctial_to_cartesian(aegis["elements"])
+    to_rsw = inertial_to_rsw_rotation_matrix(np.linalg.solve(si_to_au, aegis_state))
+    state_difference = np.linalg.solve(si_to_au, state - aegis_state)
+    jacobian_inverse = np.linalg.inv(jacobian)
+    aegis_state_covariance = jacobian_inverse @ aegis["covariance"] @ jacobian_inverse.T
+    to_si = np.linalg.inv(si_to_au)
+    position_sigma = np.sqrt(np.diag(to_rsw @ (to_si @ state_covariance @ to_si.T)[:3, :3] @ to_rsw.T))
+    aegis_position_sigma = np.sqrt(np.diag(to_rsw @ (to_si @ aegis_state_covariance @ to_si.T)[:3, :3] @ to_rsw.T))
+    position_difference = to_rsw @ state_difference[:3]
+    velocity_difference = to_rsw @ state_difference[3:]
+    print("  Heliocentric state, tudat - Aegis (tudat 1-sigma, Aegis 1-sigma):")
+    for component, name in enumerate(("R", "S", "W")):
+        print(f"    {name}: {position_difference[component] / 1000.0:10.3f} km "
+              f"({position_sigma[component] / 1000.0:.3f} km, {aegis_position_sigma[component] / 1000.0:.3f} km), "
+              f"{velocity_difference[component] * 1e3:10.4f} mm/s")
+    print(f"  Position difference: {np.linalg.norm(position_difference) / 1000.0:.3f} km")
+
+
+def export_orbit_solution_at_aegis_epoch(output, estimator, aegis, appendix_str=""):
+    """Save the estimated orbit, and its formal covariance, at the Aegis epoch."""
+    epoch = aegis["epoch"]
+    heliocentric_state = state_at_epoch(output, epoch)
+    propagated_covariance = np.asarray(estimation_analysis.propagate_covariance(
+        output.covariance, estimator.state_transition_interface, [epoch],
+    )[epoch])
+    sun_gravitational_parameter = spice.get_body_gravitational_parameter("Sun")
+    elements = heliocentric_ecliptic_elements(heliocentric_state, epoch, sun_gravitational_parameter)
+
+    solution = {
+        "target": TARGET,
+        "dataset": DATASET_LABEL,
+        "epoch_tdb_seconds_since_j2000": float(epoch),
+        "epoch_julian_day_tdb": float(time_representation.seconds_since_epoch_to_julian_day(epoch)),
+        "central_body": "Sun",
+        "frame_orientation": "ECLIPJ2000",
+        "sun_gravitational_parameter": float(sun_gravitational_parameter),
+        "elements": {
+            "semi_major_axis": float(elements[0]),
+            "eccentricity": float(elements[1]),
+            "inclination": float(elements[2]),
+            "argument_of_periapsis": float(elements[3]),
+            "longitude_of_ascending_node": float(elements[4]),
+            "mean_anomaly": float(elements[5]),
+        },
+        "units": "m, rad, m/s^2",
+        # Non-gravitational accelerations are not part of the dynamical model
+        "A1": 0.0,
+        "A2": 0.0,
+        "heliocentric_state_j2000": [float(value) for value in heliocentric_state],
+        # Formal covariance of the heliocentric J2000 (equatorial) Cartesian state above, at the same epoch [m, m/s]
+        "covariance_heliocentric_state_j2000": np.asarray(propagated_covariance)[:6, :6].tolist(),
+    }
+    orbit_solution_path = Path(__file__).with_name(
+        orbit_solution_file_name(TARGET, SOLUTION, appendix_str, "_aegis_epoch"))
+    orbit_solution_path.write_text(json.dumps(solution, indent=2))
+    print(f"Saved the orbit solution to {orbit_solution_path}")
+
+
 def main():
-    """Estimate the orbit of the target from MPC astrometry and compare it with JPL."""
-    print(f"Starting estimation of {TARGET}", flush=True)
+    """Estimate the selected orbit solution with both data formats, compare it with JPL (and Aegis), save it, and
+    sample its line of variations."""
+    global DATASET_LABEL
+    print(f"Starting estimation of {TARGET}: {SOLUTIONS[SOLUTION]['label']}", flush=True)
     spice.load_standard_kernels()
     for kernel in SB441_N16_KERNELS:
         spice.load_kernel(str(Path(get_spice_kernel_path()) / kernel))
-    tracking_data, observation_start_epoch, observation_end_epoch = load_mpc_astrometry()
-    tracking_data_ades, observation_start_epoch_ades, observation_end_epoch_ades = load_mpc_ades_astrometry()
-    print(observation_start_epoch-observation_start_epoch_ades)
-    print(observation_end_epoch-observation_end_epoch_ades)
-    # The estimated orbit is exported at the epoch of the JPL orbit solution, which must be covered by the propagation
+    if REFERENCE_EPHEMERIS_SOURCE == "bsp":
+        spice.load_kernel(str(TARGET_BSP_PATH))
+    elif REFERENCE_EPHEMERIS_SOURCE != "horizons":
+        raise ValueError(f"REFERENCE_EPHEMERIS_SOURCE must be 'bsp' or 'horizons', not {REFERENCE_EPHEMERIS_SOURCE!r}")
+    # The estimated orbit is saved at the epoch of the JPL orbit solution (and at the one of the Aegis orbit)
     jpl_solution = jpl_orbit_solution()
-    print(f"\nRunning estimation for: {DATASET_LABEL}...", flush=True)
-    output, dataset, estimator, parameters_to_estimate, bodies, propagator_settings = perform_estimation(
-        tracking_data, observation_start_epoch, observation_end_epoch, jpl_solution["epoch"],
-    )
-    (output_ades, dataset_ades, estimator_ades, parameters_to_estimate_ades, bodies_ades,
-     propagator_settings_ades) = perform_estimation(
-        tracking_data_ades, observation_start_epoch_ades, observation_end_epoch_ades, jpl_solution["epoch"],
-    )
-    residuals = residual_table(output, dataset)
-    residuals_ades = residual_table(output_ades, dataset_ades)
-    print_residual_summary(residuals)
-    print_residual_summary(residuals_ades)
-    export_orbit_solution(output, estimator, jpl_solution, ORBIT_SOLUTION_PATH, appendix_str = "OBS80",
-                          bodies=bodies, estimation_epoch=0.5 * (observation_start_epoch + observation_end_epoch))
-    export_orbit_solution(output_ades, estimator_ades, jpl_solution, ORBIT_SOLUTION_PATH, appendix_str = "ADES",
-                          bodies=bodies_ades,
-                          estimation_epoch=0.5 * (observation_start_epoch_ades + observation_end_epoch_ades))
+    aegis_orbit = load_aegis_orbit(AEGIS_ORBIT_PATH) if COMPARE_WITH_AEGIS else None
 
-    # Line of variations, sampled after the nominal solutions have been exported
-    estimations = {
-        "OBS80": (output, dataset, estimator, parameters_to_estimate, bodies, propagator_settings,
-                  0.5 * (observation_start_epoch + observation_end_epoch)),
-        "ADES": (output_ades, dataset_ades, estimator_ades, parameters_to_estimate_ades, bodies_ades,
-                 propagator_settings_ades, 0.5 * (observation_start_epoch_ades + observation_end_epoch_ades)),
-    }  # the last entry is the estimation epoch, as set in perform_estimation
-    for appendix_str in LOV_DATASETS:
-        (lov_output, lov_dataset, lov_estimator, lov_parameters, lov_bodies,
-         lov_propagator_settings, lov_estimation_epoch) = estimations[appendix_str]
-        print(f"\nLine of variations for: {DATASET_LABEL} ({appendix_str})", flush=True)
-        lov_points = sample_lov(lov_output, lov_dataset, lov_estimator, lov_parameters)
-        export_lov_solutions(lov_points, lov_bodies, lov_propagator_settings, lov_estimation_epoch, jpl_solution, appendix_str)
-        plot_lov(lov_points, appendix_str)
-    plot_results(output, estimator, residuals)
-    plot_results(output_ades, estimator_ades, residuals_ades)
-    plot_residuals_difference_ades_non_ades(residuals, residuals_ades)
+    residuals_per_format = {}
+    for data_format in DATA_FORMATS:
+        DATASET_LABEL = f"MPC astrometry, {SOLUTIONS[SOLUTION]['label']}, {FORMAT_NAMES[data_format]}"
+        print(f"\nRunning estimation for: {DATASET_LABEL}...", flush=True)
+        tracking_data, observation_start_epoch, observation_end_epoch = load_astrometry(SOLUTION, data_format, TARGET)
+        (output, dataset, estimator, parameters_to_estimate, bodies, propagator_settings, post_fit,
+         matched_rows) = perform_estimation(
+            tracking_data, observation_start_epoch, observation_end_epoch, jpl_solution["epoch"],
+        )
+        # Estimation epoch, as set in perform_estimation
+        estimation_epoch = 0.5 * (observation_start_epoch + observation_end_epoch)
+        residuals = residual_table(output, dataset)
+        print_residual_summary(residuals)
+        residuals_per_format[data_format] = residuals
+
+        if COMPARE_WITH_AEGIS:
+            # The residuals of Aegis are those of the NEOCC solution with time uncertainties
+            if SOLUTION == "neocc_unpublished":
+                compare_with_aegis(residuals, dataset, post_fit, matched_rows)
+            compare_orbit_with_aegis(output, estimator, aegis_orbit)
+            export_orbit_solution_at_aegis_epoch(output, estimator, aegis_orbit, appendix_str=data_format)
+        export_orbit_solution(output, estimator, jpl_solution, ORBIT_SOLUTION_PATH, appendix_str=data_format,
+                              bodies=bodies, estimation_epoch=estimation_epoch)
+
+        if COMPUTE_LOV and data_format in LOV_DATASETS:
+            print(f"\nLine of variations for: {DATASET_LABEL}", flush=True)
+            lov_points = sample_lov(output, dataset, estimator, parameters_to_estimate)
+            export_lov_solutions(lov_points, bodies, propagator_settings, estimation_epoch, jpl_solution, data_format)
+            plot_lov(lov_points, data_format)
+
+        sky_rates = compute_sky_rates(dataset)
+        along_track, cross_track = compute_along_cross_track_directions(sky_rates)
+        track_residuals = project_residuals_on_track(residuals, sky_rates, along_track, cross_track)
+        plot_results(output, estimator, residuals, track_residuals)
+
+    DATASET_LABEL = f"MPC astrometry, {SOLUTIONS[SOLUTION]['label']}"
+    plot_residuals_difference_ades_non_ades(residuals_per_format["OBS80"], residuals_per_format["ADES"])
     prefit_mpc_time, prefit_ades_time = compute_prefit_time_difference_residuals()
     plot_residuals_difference_ades_non_ades(
         prefit_mpc_time, prefit_ades_time,
         title=f"{DATASET_LABEL}: prefit residuals on the Horizons trajectory, with the same angles",
         labels=("MPC 80-column time", "ADES time"),
     )
+    # Figures of both formats, shown together (or saved to one PDF)
+    show_or_save_figures()
 
 
 if __name__ == "__main__":
