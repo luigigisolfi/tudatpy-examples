@@ -12,10 +12,11 @@ solutions can be computed, selected with SOLUTION:
   weights and the selection of its residual file NEOCC_PUBLISHED_RWO_PATH (VFCC17 weights with the OrbFit corrections for
   most stations, and the uncertainties of the ADES records for F65, V37, V28 and Q63). The 4 observations that NEOCC
   rejects are rejected, without any other outlier rejection.
-* "neocc_unpublished": the NEOCC (Aegis) solution with time uncertainties: all 94 observations, with the post-fit weights
-  (including the correlation between right ascension and declination) of its residual file NEOCC_UNPUBLISHED_RWO_PATH, in
-  which the uncertainty of the epoch of each observation is converted to an angular uncertainty along the sky motion.
-  Aegis accepts all observations, so none is rejected.
+* "neocc_unpublished": the NEOCC (Aegis) solution with time uncertainties: all 94 observations, with the adopted
+  uncertainties and correlation (sigRA, sigDec, sigCorr) and the time uncertainties (sigTime) of its ADES residual file
+  NEOCC_UNPUBLISHED_RWO_PATH. The time uncertainty of each observation is converted to an angular uncertainty along the
+  sky motion of the orbit, which is first fitted without the time uncertainties. Aegis accepts all observations, so none
+  is rejected.
 
 For each format, the script:
 
@@ -211,30 +212,46 @@ def read_neocc_published_rwo(path=NEOCC_PUBLISHED_RWO_PATH):
 
 
 def read_neocc_unpublished_rwo_xml(path=NEOCC_UNPUBLISHED_RWO_PATH):
-    """Observations of the NEOCC (Aegis) ADES residual file with time uncertainties: post-fit uncertainties, residuals.
+    """Observations of the NEOCC (Aegis) ADES residual file with time uncertainties: uncertainties and residuals.
 
-    The post-fit uncertainties (localUse fields sigRA_post, sigDec_post, sigCorr_post) include the uncertainty of the
-    epoch of each observation, converted to an angular uncertainty along the sky motion.
+    The file is read with parse_ades_file, from the elements of the Optical Residuals Group. The adopted uncertainties
+    sigRA, sigDec and sigCorr do not include the time uncertainty sigTime (ADES description, Table 17); sigCorr and
+    sigTime are assumed zero if not present. The time uncertainty is converted to an angular one along the sky motion
+    (add_time_uncertainty), which is not known here: the sky motion is set to zero, so that the uncertainties are the
+    adopted ones only, and the estimation then sets it from the orbit fitted with them (see perform_estimation).
     """
-    rows = []
-    for optical in ElementTree.parse(path).getroot().iter("optical"):
-        local_use = optical.find("localUse")
+    ades_table = parse_ades_file(str(path), optional_fields=("sigCorr", "sigTime")).to_pandas()
+    table = pd.DataFrame({
+        "station": ades_table["observatory"],
         # ADES times are UTC
-        utc_seconds = (pd.Timestamp(optical.findtext("obsTime")) - pd.Timestamp("2000-01-01T12:00:00Z")).total_seconds()
-        rows.append({
-            "station": optical.findtext("stn"),
-            "tdb_seconds": utc_seconds_to_tdb(utc_seconds),
-            "ra": np.deg2rad(float(optical.findtext("ra"))),
-            "dec": np.deg2rad(float(optical.findtext("dec"))),
-            "sigma_ra": float(local_use.findtext("sigRA_post")),
-            "sigma_dec": float(local_use.findtext("sigDec_post")),
-            "correlation": float(local_use.findtext("sigCorr_post")),
-            "selected": optical.findtext("selAst") == "A",
-            "res_ra": float(optical.findtext("resRA")),
-            "res_dec": float(optical.findtext("resDec")),
-            "chi": float(local_use.findtext("chi")),
-        })
-    return check_weights_table(pd.DataFrame(rows), path)
+        "tdb_seconds": [utc_seconds_to_tdb(utc_seconds) for utc_seconds in ades_table["epoch_seconds_UTC"]],
+        "ra": ades_table["RA"] % (2.0 * np.pi),
+        "dec": ades_table["DEC"],
+        "selected": ades_table["selAst"].isin(["A", "a"]),
+        "res_ra": ades_table["resRA"],
+        "res_dec": ades_table["resDec"],
+    })
+    table["sig_ra"], table["sig_dec"] = ades_table["sigRA"], ades_table["sigDec"]
+    table["sig_corr"] = ades_table["sigCorr"].fillna(0.0) if "sigCorr" in ades_table else 0.0
+    table["sig_time"] = ades_table["sigTime"].fillna(0.0) if "sigTime" in ades_table else 0.0
+    table["ra_rate"], table["dec_rate"] = 0.0, 0.0
+    return check_weights_table(add_time_uncertainty(table), path)
+
+
+def add_time_uncertainty(table):
+    """Set the uncertainties of each observation from its adopted uncertainties and its time uncertainty.
+
+    The time uncertainty sig_time [s] is converted to an angular uncertainty along the sky motion w = (ra_rate,
+    dec_rate) [arcsec/s, RA*cos(Dec) and Dec], and added to the covariance of (RA*cos(Dec), Dec) given by sig_ra, sig_dec
+    [arcsec] and sig_corr: sig_time^2 w w^T.
+    """
+    variance_ra = table["sig_ra"] ** 2 + (table["sig_time"] * table["ra_rate"]) ** 2
+    variance_dec = table["sig_dec"] ** 2 + (table["sig_time"] * table["dec_rate"]) ** 2
+    covariance = (table["sig_corr"] * table["sig_ra"] * table["sig_dec"]
+                  + table["sig_time"] ** 2 * table["ra_rate"] * table["dec_rate"])
+    table["sigma_ra"], table["sigma_dec"] = np.sqrt(variance_ra), np.sqrt(variance_dec)
+    table["correlation"] = covariance / (table["sigma_ra"] * table["sigma_dec"])
+    return table
 
 
 def check_weights_table(table, path):
@@ -304,11 +321,13 @@ def match_observations(observation_dataset, table, source):
     return matched_rows, dict(zip(observation_ids, zip(times, stations)))
 
 
-def apply_solution_weights(solution, observation_dataset):
+def apply_solution_weights(solution, observation_dataset, sky_motion=None):
     """Apply the weights and the rejections of a solution to an observation dataset.
 
-    Returns the table of NEOCC weights and the mapping of observation id to table row (None for "jpl_published", whose
-    VFCC17 weights are already set when the tracking data is loaded).
+    For the solution with time uncertainties, sky_motion maps rows of its residual file to the sky motion (RA*cos(Dec),
+    Dec) [arcsec/s] used to convert the time uncertainty to an angular one; without it, or for the rows that are not
+    given, the time uncertainty is not included. Returns the table of NEOCC weights and the mapping of observation id to
+    table row (None for "jpl_published", whose VFCC17 weights are already set when the tracking data is loaded).
     """
     check_solution(solution)
     weights = SOLUTIONS[solution]["weights"]
@@ -318,6 +337,14 @@ def apply_solution_weights(solution, observation_dataset):
         table, source = read_neocc_published_rwo(), "the NEOCC published solution"
     else:
         table, source = read_neocc_unpublished_rwo_xml(), "the NEOCC solution with time uncertainties"
+        if sky_motion is not None:
+            rows = list(sky_motion)
+            table.loc[rows, ["ra_rate", "dec_rate"]] = np.array([sky_motion[row] for row in rows])
+            table = check_weights_table(add_time_uncertainty(table), NEOCC_UNPUBLISHED_RWO_PATH)
+            print(f"Sky motion of the time uncertainties from the fitted orbit for {len(rows)} of {len(table)} "
+                  "observations.", flush=True)
+        else:
+            print("Time uncertainties not included (no sky motion yet).", flush=True)
     matched_rows, epochs_and_stations = match_observations(observation_dataset, table, source)
 
     expected_covariances = {}
@@ -406,6 +433,7 @@ MINIMUM_RMS_RESIDUAL_CHANGE = 1.0e-12 # [rad] Estimation settings, stops the fit
 # ADES precTime is in millionths of a day, so 80-column submissions have 1 (6 decimals of a day) or 10 (5 decimals)
 ADES_TIME_PRECISION_UNIT = 1.0e-6 * constants.JULIAN_DAY # [s]
 TRACKLET_MAXIMUM_GAP = 6.0 * 3600.0 # [s] largest gap between observations of one station used to compute its proper motion
+SKY_MOTION_TIME_STEP = 60.0 # [s] half step of the central differences of the computed angles giving the sky motion
 
 PLOT_PATH = Path(__file__).with_suffix(".pdf")
 ARCSEC_PER_RADIAN = 180.0 / np.pi * 3600.0 # unit conversions
@@ -667,16 +695,61 @@ def propagate_to_epoch(bodies, initial_state, initial_epoch, epoch, initial_cova
     return state, covariance
 
 
+def sky_motion_from_orbit(observation_dataset, bodies, state_history):
+    """Sky motion (RA*cos(Dec), Dec) [arcsec/s] of each active observation, computed from a trajectory of the target.
+
+    The trajectory (relative to PROPAGATION_CENTRAL_BODY) is installed as the ephemeris of the target, and the angles
+    are computed with the observation models of the fit at the epoch of each observation -/+ SKY_MOTION_TIME_STEP, so
+    that the motion includes the topocentric parallax and the light time as in the fit. Returns a dict of observation
+    id to sky motion.
+    """
+    bodies.get(TARGET).ephemeris = environment_setup.create_body_ephemeris(
+        environment_setup.ephemeris.tabulated(state_history, PROPAGATION_CENTRAL_BODY, FRAME_ORIENTATION), TARGET)
+    simulators = observations_simulation_settings.create_observation_simulators(
+        observation_model_settings(observation_dataset), bodies)
+    data = observation_dataset.get_data(
+        observations.observation_query.active,
+        fields=("times", "observation_ids", "set_ids", "metadata"),
+        ordering="estimation",
+    )
+    sky_motion = {}
+    for observation_id, time, set_id in zip(data["observation_ids"], data["times"], data["set_ids"]):
+        simulation_times = [float(time) - SKY_MOTION_TIME_STEP, float(time) + SKY_MOTION_TIME_STEP]
+        simulated = observations.simulate_observation_dataset(
+            [observations_simulation_settings.tabulated_simulation_settings(
+                observable_models_setup.model_settings.angular_position_type,
+                data["metadata"][set_id]["link_definition"],
+                simulation_times,
+            )],
+            simulators, bodies,
+        )
+        # One (RA, Dec) observation per simulated epoch, sorted by epoch
+        epochs_and_angles = sorted(zip((float(epoch) for epoch in simulated.get_times()), simulated.get_observations()))
+        if not np.allclose([epoch for epoch, _ in epochs_and_angles], simulation_times):
+            raise RuntimeError(f"The angles around observation {observation_id} were not simulated at the requested epochs.")
+        (ra_before, dec_before), (ra_after, dec_after) = (np.asarray(angles, dtype=float) for _, angles in epochs_and_angles)
+        ra_rate = np.angle(np.exp(1j * (ra_after - ra_before))) / (2.0 * SKY_MOTION_TIME_STEP)
+        dec_rate = (dec_after - dec_before) / (2.0 * SKY_MOTION_TIME_STEP)
+        sky_motion[observation_id] = (
+            ra_rate * np.cos(0.5 * (dec_before + dec_after)) * ARCSEC_PER_RADIAN, dec_rate * ARCSEC_PER_RADIAN)
+    return sky_motion
+
+
 def perform_estimation(
         tracking_data,
         observation_start_epoch,
         observation_end_epoch,
         output_epoch,
+        sky_motion=None,
 ):
     """Estimate state of target asteroid.
 
     The environment covers the observation interval and ``output_epoch``, at which the estimated orbit is needed. The
     propagation of the estimation only covers the observation interval, extended by ESTIMATION_PROPAGATION_BUFFER.
+
+    For the solution with time uncertainties, the estimation is done twice, as no ephemeris of the target is assumed to
+    be known: the first time without the time uncertainties, the second time with the time uncertainties converted to
+    angular ones along the sky motion of the orbit fitted the first time (``sky_motion``, see apply_solution_weights).
     """
 
     # Set estimation epoch to mid-epoch of observations
@@ -714,7 +787,7 @@ def perform_estimation(
         tracking_data, bodies, apply_corrections=True)
 
     # Weights and rejections of the NEOCC solutions (the VFCC17 weights of "jpl_published" are set when loading)
-    post_fit, matched_rows = apply_solution_weights(SOLUTION, observation_dataset)
+    post_fit, matched_rows = apply_solution_weights(SOLUTION, observation_dataset, sky_motion)
     if SOLUTIONS[SOLUTION]["outlier_rejection"]:
         # Use the installed Horizons ephemeris before propagation to compute prefit
         # and possibly reject outliers above a given sigma limit.
@@ -771,6 +844,14 @@ def perform_estimation(
         f"for diagnostics (best: {output.best_iteration}; zero-based indices).",
         flush=True,
     )
+    if SOLUTIONS[SOLUTION]["weights"] == "neocc_unpublished" and sky_motion is None:
+        print("Repeating the estimation with the time uncertainties along the sky motion of the fitted orbit.",
+              flush=True)
+        orbit_sky_motion = sky_motion_from_orbit(observation_dataset, bodies, last_state_history(output))
+        return perform_estimation(
+            tracking_data, observation_start_epoch, observation_end_epoch, output_epoch,
+            sky_motion={matched_rows[observation_id]: rates for observation_id, rates in orbit_sky_motion.items()},
+        )
     # The parameter set, bodies and propagator settings are also returned, for the sampling of the line of variations
     return (output, observation_dataset, estimator, parameters_to_estimate, bodies, propagator_settings, post_fit,
             matched_rows)
@@ -1573,23 +1654,35 @@ def observation_stations(observation_dataset):
     )
 
 
-def compare_with_aegis(residuals, observation_dataset, post_fit, matched_rows):
-    """Compare the on-sky residuals and the chi of every observation with the Aegis values."""
+def compare_with_aegis(output, residuals, observation_dataset, post_fit, matched_rows):
+    """Compare the on-sky residuals and the chi of every observation with the Aegis values.
+
+    The chi of an observation is normalised with the covariance of its post-fit residual, C - A P A^T, with C the
+    covariance of the observation, A its partials with respect to the estimated parameters and P their covariance, as
+    in OrbFit and Aegis: the residual of an observation that constrains the orbit strongly is smaller than its
+    uncertainty. The chi of the Aegis residuals is computed in the same way (Aegis reports its own chi in localUse,
+    which is not part of the ADES standard).
+    """
     vector_data = observation_dataset.observation_vector_data(include_rejected=True)
+    design_matrix = np.asarray(output.design_matrix)
+    parameter_covariance = np.asarray(output.covariance)
     rows = []
     for observation_id, panel in residuals.groupby("observation_id", sort=False):
         row = post_fit.loc[matched_rows[observation_id]]
         residual = panel.sort_values("component")["residual"].to_numpy()
-        covariance = np.asarray(vector_data.inverse_weight_matrix_for_observation(observation_id))
+        partials = design_matrix[[vector_data.vector_row(observation_id, component) for component in (0, 1)]]
+        residual_covariance = (np.asarray(vector_data.inverse_weight_matrix_for_observation(observation_id))
+                               - partials @ parameter_covariance @ partials.T)
         cos_dec = np.cos(observation_dataset.observation_value(observation_id)[1])
+        aegis_residual = np.array([row["res_ra"] / cos_dec, row["res_dec"]]) / ARCSEC_PER_RADIAN
         rows.append({
             "station": row["station"],
             "res_ra": residual[0] * cos_dec * ARCSEC_PER_RADIAN,
             "res_dec": residual[1] * ARCSEC_PER_RADIAN,
             "aegis_res_ra": row["res_ra"],
             "aegis_res_dec": row["res_dec"],
-            "chi": np.sqrt(residual @ np.linalg.solve(covariance, residual)),
-            "aegis_chi": row["chi"],
+            "chi": np.sqrt(residual @ np.linalg.solve(residual_covariance, residual)),
+            "aegis_chi": np.sqrt(aegis_residual @ np.linalg.solve(residual_covariance, aegis_residual)),
         })
     comparison = pd.DataFrame(rows)
     rms = lambda values: np.sqrt(np.mean(np.square(values)))
@@ -1895,7 +1988,7 @@ def main():
         if COMPARE_WITH_AEGIS:
             # The residuals of Aegis are those of the NEOCC solution with time uncertainties
             if SOLUTION == "neocc_unpublished":
-                compare_with_aegis(residuals, dataset, post_fit, matched_rows)
+                compare_with_aegis(output, residuals, dataset, post_fit, matched_rows)
             compare_orbit_with_aegis(output, estimator, aegis_orbit)
             export_orbit_solution_at_aegis_epoch(output, estimator, aegis_orbit, appendix_str=data_format)
         export_orbit_solution(output, estimator, jpl_solution, ORBIT_SOLUTION_PATH, appendix_str=data_format,

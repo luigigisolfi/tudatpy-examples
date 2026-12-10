@@ -68,7 +68,7 @@ Direct inputs:
 target_mpc_code = 433
 
 observations_start = datetime.datetime(2018, 1, 1)
-observations_end = datetime.datetime(2023, 7, 1)
+observations_end = datetime.datetime(2030, 7, 1)
 
 # number of iterations for our estimation
 number_of_pod_iterations = 6
@@ -111,6 +111,8 @@ batch.filter(
     epoch_start=observations_start,
     epoch_end=observations_end,
 )
+
+exit()
 
 """
 Other than **Earth-based telescopes**, our batch also includes observations from **space telescopes**.
