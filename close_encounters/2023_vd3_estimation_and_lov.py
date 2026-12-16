@@ -59,7 +59,6 @@ from tudatpy.estimation import estimation_analysis, observable_models_setup, obs
 from tudatpy.estimation.observations_setup import observations_simulation_settings
 from tudatpy.math import interpolators
 from tudatpy.data_input.resource_paths import get_spice_kernel_path
-from tudatpy.data_input.tracking_data.ades.reader import read_ades_data
 from tudatpy.data_input.tracking_data.ades import parse_ades_file
 
 
@@ -77,6 +76,11 @@ NEOCC_PUBLISHED_RWO_PATH = FOLDER / "2023VD3.rwo"  # NEOCC published solution (O
 NEOCC_UNPUBLISHED_RWO_PATH = FOLDER / "2023VD3.rwo_xml"  # NEOCC solution with time uncertainties (ADES residual file)
 MATCH_TIME_TOLERANCE = 1.0  # [s] largest time difference between an observation and its NEOCC record
 MATCH_ANGLE_TOLERANCE = 0.5  # [arcsec] largest RA * cos(dec) or Dec difference between them
+# Largest differences between the uncertainties built with the time uncertainties and the post-fit ones of Aegis. The file
+# rounds the post-fit sigmas to 1e-4 arcsec (up to 2.5e-4 relative for the smallest, 0.2 arcsec), and the sky motion of
+# the fitted orbit differs slightly from that of the Aegis orbit
+POST_FIT_SIGMA_TOLERANCE = 1.0e-3  # [-] relative difference of sigma_ra, sigma_dec with sigRA_post, sigDec_post
+POST_FIT_CORRELATION_TOLERANCE = 1.0e-3  # [-] difference of the correlation with sigCorr_post
 
 SOLUTIONS = {
     "jpl_published": {
@@ -143,8 +147,7 @@ def load_astrometry(solution, data_format, target):
             add_star_catalog_corrections=True,  # Correct for catalog biases
         )
     elif data_format == "ADES":
-        # As read_ades_data (parse_ades_file, then read_astropy_optical_data), with the excluded stations removed in
-        # between
+        # Excluded stations removed in between
         ades_table = parse_ades_file(str(ADES_OBSERVATIONS_PATH))
         if excluded_stations:
             keep = np.array([str(station) not in excluded_stations for station in ades_table["observatory"]])
@@ -160,7 +163,6 @@ def load_astrometry(solution, data_format, target):
         raise ValueError(f"Unknown data format '{data_format}' (use one of {DATA_FORMATS})")
     first_epoch, last_epoch = get_tracking_data_epoch_bounds(tracking_data)
     return tracking_data, float(first_epoch), float(last_epoch)
-
 
 #####################################################################
 #################   NEOCC WEIGHTS   #################################
@@ -210,27 +212,31 @@ def read_neocc_published_rwo(path=NEOCC_PUBLISHED_RWO_PATH):
         })
     return check_weights_table(pd.DataFrame(rows), path)
 
-
 def read_neocc_unpublished_rwo_xml(path=NEOCC_UNPUBLISHED_RWO_PATH):
     """Observations of the NEOCC (Aegis) ADES residual file with time uncertainties: uncertainties and residuals.
 
-    The file is read with parse_ades_file, from the elements of the Optical Residuals Group. The adopted uncertainties
-    sigRA, sigDec and sigCorr do not include the time uncertainty sigTime (ADES description, Table 17); sigCorr and
-    sigTime are assumed zero if not present. The time uncertainty is converted to an angular one along the sky motion
-    (add_time_uncertainty), which is not known here: the sky motion is set to zero, so that the uncertainties are the
-    adopted ones only, and the estimation then sets it from the orbit fitted with them (see perform_estimation).
+    The epochs, angles and adopted uncertainties (sigRA, sigDec, sigCorr, sigTime, from the elements of the Optical
+    Residuals Group) are read with parse_ades_file, and the selection flags and residuals, which it does not return,
+    with read_aegis_records. The adopted uncertainties sigRA, sigDec and sigCorr do not include the time uncertainty
+    sigTime (ADES description, Table 17); sigCorr and sigTime are assumed zero if not present. The time uncertainty is
+    converted to an angular one along the sky motion (add_time_uncertainty), which is not known here: the sky motion is
+    set to zero, so that the uncertainties are the adopted ones only, and the estimation then sets it from the orbit
+    fitted with them (see perform_estimation).
     """
-    ades_table = parse_ades_file(str(path), optional_fields=("sigCorr", "sigTime")).to_pandas()
+    ades_table = parse_ades_file(str(path)).to_pandas()
+    if not {"sigRA", "sigDec"} <= set(ades_table.columns):
+        raise ValueError(f"{path} has no adopted uncertainties (sigRA, sigDec).")
+    records = read_aegis_records(path)
     table = pd.DataFrame({
-        "station": ades_table["observatory"],
+        "station": ades_table["observatory"].astype(str),
         # ADES times are UTC
         "tdb_seconds": [utc_seconds_to_tdb(utc_seconds) for utc_seconds in ades_table["epoch_seconds_UTC"]],
         "ra": ades_table["RA"] % (2.0 * np.pi),
         "dec": ades_table["DEC"],
-        "selected": ades_table["selAst"].isin(["A", "a"]),
-        "res_ra": ades_table["resRA"],
-        "res_dec": ades_table["resDec"],
     })
+    check_same_records(records, table, path)
+    table["selected"] = records["selected"].to_numpy()
+    table["res_ra"], table["res_dec"] = records["res_ra"].to_numpy(), records["res_dec"].to_numpy()
     table["sig_ra"], table["sig_dec"] = ades_table["sigRA"], ades_table["sigDec"]
     table["sig_corr"] = ades_table["sigCorr"].fillna(0.0) if "sigCorr" in ades_table else 0.0
     table["sig_time"] = ades_table["sigTime"].fillna(0.0) if "sigTime" in ades_table else 0.0
@@ -252,6 +258,94 @@ def add_time_uncertainty(table):
     table["sigma_ra"], table["sigma_dec"] = np.sqrt(variance_ra), np.sqrt(variance_dec)
     table["correlation"] = covariance / (table["sigma_ra"] * table["sigma_dec"])
     return table
+
+
+def read_aegis_records(path=NEOCC_UNPUBLISHED_RWO_PATH):
+    """Fields of the Aegis residual file that parse_ades_file does not return, one row per record in the order of the file.
+
+    These are the selection flag (selAst: A or a accepted, D or d deleted) and the residuals resRA, resDec [arcsec,
+    RA*cos(Dec) and Dec] of the Optical Residuals Group, and the post-fit uncertainties that Aegis writes in localUse (not
+    part of the ADES standard): the adopted ones (sigRA, sigDec, sigCorr) with the time uncertainty sigTime added along
+    the sky motion of its orbit, as sigRA_post, sigDec_post [arcsec] and sigCorr_post. The station and angles of each
+    record are returned too, to check that the records line up with other tables of the file (check_same_records).
+    """
+    rows = []
+    for optical in ElementTree.parse(path).getroot().iter("optical"):
+        local_use = optical.find("localUse")
+        record = f"The record of station {optical.findtext('stn')} at {optical.findtext('obsTime')} in {path}"
+        residual_fields = [optical.findtext(field) for field in ("selAst", "resRA", "resDec")]
+        if None in residual_fields:
+            raise ValueError(f"{record} has no selection flag or residuals (selAst, resRA, resDec).")
+        post_fit = [None if local_use is None else local_use.findtext(field)
+                    for field in ("sigRA_post", "sigDec_post", "sigCorr_post")]
+        if None in post_fit:
+            raise ValueError(f"{record} has no post-fit uncertainties (localUse).")
+        rows.append({
+            "station": optical.findtext("stn"),
+            "ra": np.deg2rad(float(optical.findtext("ra"))),
+            "dec": np.deg2rad(float(optical.findtext("dec"))),
+            "selected": residual_fields[0].strip() in ("A", "a"),
+            "res_ra": float(residual_fields[1]),
+            "res_dec": float(residual_fields[2]),
+            "sigma_ra_post": float(post_fit[0]),
+            "sigma_dec_post": float(post_fit[1]),
+            "correlation_post": float(post_fit[2]),
+        })
+    return pd.DataFrame(rows)
+
+
+def check_same_records(records, table, path):
+    """Check that two tables of the records of path (with station, ra and dec [rad]) list them in the same order."""
+    if len(records) != len(table):
+        raise ValueError(f"Two tables of the records of {path} have {len(records)} and {len(table)} rows.")
+    ra_difference = np.abs(np.angle(np.exp(1j * (records["ra"].to_numpy() - table["ra"].to_numpy()))))
+    dec_difference = np.abs(records["dec"].to_numpy() - table["dec"].to_numpy())
+    misaligned = ((records["station"].astype(str).to_numpy() != table["station"].astype(str).to_numpy())
+                  | (ra_difference > 1.0e-8) | (dec_difference > 1.0e-8))
+    if misaligned.any():
+        raise ValueError(f"Two tables of the records of {path} are not in the same order "
+                         f"(first different record: {int(np.argmax(misaligned))}).")
+
+
+def check_aegis_post_fit_weights(table, path=NEOCC_UNPUBLISHED_RWO_PATH):
+    """Check that the uncertainties built from the adopted and time uncertainties are the post-fit ones of Aegis.
+
+    table is the weights table of read_neocc_unpublished_rwo_xml, with the sky motion of every observation set and the
+    time uncertainties added (add_time_uncertainty). Its rows are matched to the records of the file by order, which is
+    checked with the station and the angles. Fails if sigma_ra or sigma_dec differ from sigRA_post or sigDec_post by
+    more than POST_FIT_SIGMA_TOLERANCE (relative), or the correlation from sigCorr_post by more than
+    POST_FIT_CORRELATION_TOLERANCE. Returns the table of the two sets of uncertainties and their differences.
+    """
+    post_fit = read_aegis_records(path)
+    check_same_records(post_fit, table, path)
+    stations = table["station"].astype(str).to_numpy()
+
+    comparison = pd.DataFrame({
+        "station": stations,
+        "sigma_ra": table["sigma_ra"].to_numpy(),
+        "sigma_ra_post": post_fit["sigma_ra_post"].to_numpy(),
+        "sigma_dec": table["sigma_dec"].to_numpy(),
+        "sigma_dec_post": post_fit["sigma_dec_post"].to_numpy(),
+        "correlation": table["correlation"].to_numpy(),
+        "correlation_post": post_fit["correlation_post"].to_numpy(),
+    })
+    comparison["ra_relative_difference"] = comparison["sigma_ra"] / comparison["sigma_ra_post"] - 1.0
+    comparison["dec_relative_difference"] = comparison["sigma_dec"] / comparison["sigma_dec_post"] - 1.0
+    comparison["correlation_difference"] = comparison["correlation"] - comparison["correlation_post"]
+    largest = {column: comparison[column].abs().max()
+               for column in ("ra_relative_difference", "dec_relative_difference", "correlation_difference")}
+    print(f"Weights against the Aegis post-fit uncertainties ({len(comparison)} observations): largest relative "
+          f"difference {largest['ra_relative_difference']:.2e} (RA*cos(Dec)), {largest['dec_relative_difference']:.2e} "
+          f"(Dec); largest correlation difference {largest['correlation_difference']:.2e}.", flush=True)
+
+    different = ((comparison["ra_relative_difference"].abs() > POST_FIT_SIGMA_TOLERANCE)
+                 | (comparison["dec_relative_difference"].abs() > POST_FIT_SIGMA_TOLERANCE)
+                 | (comparison["correlation_difference"].abs() > POST_FIT_CORRELATION_TOLERANCE))
+    if different.any():
+        raise ValueError(
+            f"{int(different.sum())} of {len(comparison)} weights differ from the Aegis post-fit uncertainties:\n"
+            + comparison.loc[different].to_string(float_format=lambda value: f"{value:.5f}"))
+    return comparison
 
 
 def check_weights_table(table, path):
@@ -280,9 +374,20 @@ def angular_weight_block(declination, sigma_ra, sigma_dec, correlation):
     ]) / (1.0 - correlation**2)
 
 
+def get_dataset_data(observation_dataset, condition, fields, ordering="internal"):
+    """Data of the selected observations of a dataset (ObservationDataset.get_data), as a dict keyed by field name.
+
+    fields are the names of ObservationDataField values (e.g. "times", "observation_ids", "metadata").
+    """
+    data_fields = [getattr(observations.ObservationDataField, field) for field in fields]
+    data = observation_dataset.get_data(condition, fields=data_fields, ordering=ordering)
+    return {field: data[data_field] for field, data_field in zip(fields, data_fields)}
+
+
 def observation_epochs_and_stations(observation_dataset):
     """Return the observation ids, epochs (as stored) and receiving stations of the active observations."""
-    data = observation_dataset.get_data(
+    data = get_dataset_data(
+        observation_dataset,
         observations.observation_query.active,
         fields=("times", "observation_ids", "set_ids", "metadata"),
         ordering="estimation",
@@ -343,6 +448,8 @@ def apply_solution_weights(solution, observation_dataset, sky_motion=None):
             table = check_weights_table(add_time_uncertainty(table), NEOCC_UNPUBLISHED_RWO_PATH)
             print(f"Sky motion of the time uncertainties from the fitted orbit for {len(rows)} of {len(table)} "
                   "observations.", flush=True)
+            # The weights must be the ones that Aegis used in its fit
+            check_aegis_post_fit_weights(table)
         else:
             print("Time uncertainties not included (no sky motion yet).", flush=True)
     matched_rows, epochs_and_stations = match_observations(observation_dataset, table, source)
@@ -399,10 +506,6 @@ AEGIS_ORBIT_PATH = Path(__file__).with_name("2023VD3.orb")
 GAUSS_GRAVITATIONAL_CONSTANT = 0.01720209895 # [au^(3/2)/day] defines the Aegis elements
 AEGIS_ELEMENT_NAMES = ("a [au]", "e sin(LP)", "e cos(LP)", "tan(i/2) sin(LN)", "tan(i/2) cos(LN)", "mean long. [deg]")
 CLOSE_APPROACH_UTC = pd.Timestamp("2023-11-08T17:43:00") # Earth close approach, marked in the residual figures
-CLOSE_APPROACH_UTC = pd.Timestamp("2034-11-09T17:55:00")
-# We reject these 6 observations due to high residuals (They are recovered when including time uncertainties)
-# JPL discards them, so we do too.
-LIST_OBS_CODES_TO_EXCLUDE = ["C40"]
 
 # Light-time geometry uses barycentric positions at emission and reception.
 GLOBAL_FRAME_ORIGIN = "SSB"
@@ -707,7 +810,8 @@ def sky_motion_from_orbit(observation_dataset, bodies, state_history):
         environment_setup.ephemeris.tabulated(state_history, PROPAGATION_CENTRAL_BODY, FRAME_ORIENTATION), TARGET)
     simulators = observations_simulation_settings.create_observation_simulators(
         observation_model_settings(observation_dataset), bodies)
-    data = observation_dataset.get_data(
+    data = get_dataset_data(
+        observation_dataset,
         observations.observation_query.active,
         fields=("times", "observation_ids", "set_ids", "metadata"),
         ordering="estimation",
@@ -800,7 +904,7 @@ def perform_estimation(
         print(
             f"Horizons prefit rejection: {observation_dataset.get_observation_ids(observations.observation_query.rejected)} "
             f"out of {len(observation_dataset.get_observation_ids())} observations (prefit >3σ).", flush=True)
-    observation_dataset.remove_rejected_observations()
+    observation_dataset.delete_rejected_observations()
 
     print("Initializing the estimator and propagating variational equations.", flush=True)
     parameters_to_estimate = parameters_setup.create_parameter_set(
@@ -886,7 +990,8 @@ def final_residuals(output, vector_data, scalar_components):
 
 def residual_table(output, observation_dataset):
     """One row per active scalar observation, in the estimator's ordering."""
-    data = observation_dataset.get_data(
+    data = get_dataset_data(
+        observation_dataset,
         observations.observation_query.active,
         fields=("times", "observation_ids", "set_ids", "metadata", "scalar_components", "weight_diagonal"),
         ordering="estimation",
@@ -1139,7 +1244,6 @@ def match_mpc_80col_times(stations, ades_utc_seconds):
     """
     batch = BatchMPC()
     batch.get_observations([TARGET], use_mpc80_format=True)
-    batch.filter(observatories_exclude=LIST_OBS_CODES_TO_EXCLUDE)
     mpc_table = batch.table
     matched_rows = []
     for station, ades_seconds in zip(stations, ades_utc_seconds):
@@ -1159,7 +1263,8 @@ def prefit_residual_table(tracking_data, bodies):
     simulators = observations_simulation_settings.create_observation_simulators(
         observation_model_settings(observation_dataset), bodies)
     observations.compute_residuals_and_dependent_variables(observation_dataset, simulators, bodies)
-    data = observation_dataset.get_data(
+    data = get_dataset_data(
+        observation_dataset,
         observations.observation_query.active,
         fields=("times", "observation_ids", "set_ids", "metadata", "residuals"),
         ordering="estimation",
@@ -1638,7 +1743,8 @@ def plot_lov(lov_points, appendix_str):
 
 def observation_stations(observation_dataset):
     """Return the observation ids and epochs of the active observations, and their receiving stations."""
-    data = observation_dataset.get_data(
+    data = get_dataset_data(
+        observation_dataset,
         observations.observation_query.active,
         fields=("times", "observation_ids", "set_ids", "metadata"),
         ordering="estimation",

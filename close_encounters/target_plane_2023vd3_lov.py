@@ -28,13 +28,13 @@ import json
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
-from tudatpy.data.sbdb import SBDBquery
-from tudatpy.data.horizons import HorizonsQuery
+from tudatpy.data_input.environment_data.sbdb import SBDBquery
+from tudatpy.data_input.environment_data.horizons import HorizonsQuery
 
 # Tudat modules
 from tudatpy import constants
-from tudatpy.interface import spice
-from tudatpy.data import get_spice_kernel_path
+from tudatpy.data_input.environment_data import spice
+from tudatpy.data_input.resource_paths import get_spice_kernel_path
 from tudatpy.dynamics import environment_setup, parameters_setup, propagation_setup, simulator
 from tudatpy.estimation import estimation_analysis
 from tudatpy.astro import close_encounters, element_conversion, time_representation
@@ -67,8 +67,9 @@ example_folder = Path(__file__).parent if "__file__" in globals() else Path.cwd(
 # Line of variations to plot, written by 2023_vd3_estimation_and_lov.py (one JSON file per LOV solution, and
 # lov_summary.json): orbit solution ("jpl_published", "neocc_published" or "neocc_unpublished", see
 # 2023_vd3_estimation_and_lov.py) and data format ("OBS80" or "ADES") with which it was computed
-LOV_SOLUTION = "jpl_published"
-LOV_DATA_FORMAT = "ADES"
+LOV_SOLUTION = "neocc_published"
+#VERSION  = "v2"
+LOV_DATA_FORMAT = "OBS80"
 lov_solutions_folder = example_folder / f"tudat_lov_solutions_{asteroid_name}_{LOV_SOLUTION}_{LOV_DATA_FORMAT}"
 
 # Refined sampling of the LOV (see "Refined sampling of the LOV" below).
@@ -76,7 +77,7 @@ refined_sigma_interval = "auto"
 REFINED_HALF_WIDTH_IN_CAPTURE_RADII = 3.0
 number_of_refined_solutions = 101
 
-# B-plane coordinates: (B_T, B_R), with the default reference vector of compute_b_plane_coordinates (the -z axis of
+# B-plane coordinates: (B_T, B_R), with the default reference vector of make_b_plane (the -z axis of
 # the ICRF). The Öpik coordinates (xi, zeta) are computed separately with compute_opik_coordinates.
 
 
@@ -459,7 +460,7 @@ earth_gravitational_parameter = bodies.get(target_body).gravitational_parameter
 
 def compute_b_plane(geocentric_state):
     """B-plane of a hyperbolic geocentric state, with the default reference vector (-z axis of the ICRF)."""
-    b_plane = close_encounters.compute_b_plane_coordinates(geocentric_state, earth_gravitational_parameter)
+    b_plane = close_encounters.make_b_plane(geocentric_state, earth_gravitational_parameter)
     return {
         "distance": np.linalg.norm(geocentric_state[:3]),
         "v_inf": b_plane.asymptotic_velocity,
